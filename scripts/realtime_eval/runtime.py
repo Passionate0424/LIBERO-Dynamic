@@ -41,12 +41,12 @@ def _rotated_frame(image: np.ndarray) -> np.ndarray:
     return np.ascontiguousarray(np.asarray(image)[::-1, ::-1])
 
 
-def _safe_obs(env: Any, obs: dict[str, Any]) -> dict[str, Any]:
+def _safe_obs(env: Any, obs: dict[str, Any], *, force_update: bool = False) -> dict[str, Any]:
     if obs is not None:
         return obs
     if hasattr(env, "env") and hasattr(env.env, "_get_observations"):
-        return env.env._get_observations()
-    return env._get_observations()
+        return env.env._get_observations(force_update=bool(force_update))
+    return env._get_observations(force_update=bool(force_update))
 
 
 def _round_scalar(value: Any, digits: int = 6) -> float | None:
@@ -584,11 +584,22 @@ class RealtimeEpisode:
         for attr in _DYNAMIC_ATTR_SNAPSHOT_KEYS:
             if hasattr(env, attr):
                 env_attrs[attr] = copy.deepcopy(getattr(env, attr))
+        base_env = getattr(env, "env", env)
+        observables_state: dict[str, tuple[float, float, Any, bool]] = {}
+        for obs_name, observable in (getattr(base_env, "_observables", None) or {}).items():
+            observables_state[str(obs_name)] = (
+                float(getattr(observable, "_time_since_last_sample", 0.0)),
+                float(getattr(observable, "_current_delay", 0.0)),
+                copy.deepcopy(getattr(observable, "_current_observed_value", None)),
+                bool(getattr(observable, "_sampled", False)),
+            )
         return {
             "sim_state": copy.deepcopy(env.sim.get_state()),
             "preview_elapsed": float(self.preview_elapsed),
             "preview_states": copy.deepcopy(self.preview_states),
             "env_attrs": env_attrs,
+            "obs_cache": copy.deepcopy(getattr(base_env, "_obs_cache", None)),
+            "observables_state": observables_state,
         }
 
     def _restore_oracle_state(self, env: Any, snap: dict[str, Any]) -> None:
@@ -600,6 +611,19 @@ class RealtimeEpisode:
             setattr(env, attr, copy.deepcopy(val))
         if self.use_preview:
             env.dynamic_multi_target_states = self.preview_states
+        base_env = getattr(env, "env", env)
+        if snap.get("obs_cache") is not None and hasattr(base_env, "_obs_cache"):
+            base_env._obs_cache = copy.deepcopy(snap["obs_cache"])
+        observables = getattr(base_env, "_observables", None) or {}
+        for obs_name, obs_state in (snap.get("observables_state") or {}).items():
+            observable = observables.get(obs_name)
+            if observable is None:
+                continue
+            t_last, cur_delay, cur_val, sampled = obs_state
+            observable._time_since_last_sample = float(t_last)
+            observable._current_delay = float(cur_delay)
+            observable._current_observed_value = copy.deepcopy(cur_val)
+            observable._sampled = bool(sampled)
 
     def _render_oracle_future_obs(
         self,
@@ -649,7 +673,7 @@ class RealtimeEpisode:
                 for _ in range(int(future_steps)):
                     env.step(zero_action)
             _restore_robot_hold_state(env, hold_state, zero_velocity=True)
-            obs_future = _safe_obs(env, None)
+            obs_future = _safe_obs(env, None, force_update=True)
             out_obs = {
                 key: np.array(value, copy=True) if hasattr(value, "shape") else value
                 for key, value in obs.items()
@@ -909,6 +933,8 @@ class RealtimeEpisode:
                     if bool(args.save_wrist_input_videos):
                         wrist_writer = imageio.get_writer(wrist_video_path, fps=float(args.video_fps), macro_block_size=None)
 
+            oracle_model_input_obs: dict[str, Any] | None = None
+
             def _record_time_faithful_frame(absolute_sim_time_s: float) -> None:
                 nonlocal next_video_sample_s, video_frame_count
                 if not bool(args.record_latency_frames):
@@ -949,9 +975,19 @@ class RealtimeEpisode:
                     else:
                         writer.append_data(agent_frame)
                 if model_input_writer is not None:
-                    agent_input = legacy.resize_video_frame(agent_frame, int(args.model_input_video_size))
+                    model_agent_src = (
+                        np.ascontiguousarray(np.asarray(oracle_model_input_obs["agentview_image"])[::-1])
+                        if oracle_model_input_obs is not None and "agentview_image" in oracle_model_input_obs
+                        else agent_frame
+                    )
+                    model_wrist_src = (
+                        np.ascontiguousarray(np.asarray(oracle_model_input_obs["robot0_eye_in_hand_image"])[::-1])
+                        if oracle_model_input_obs is not None and "robot0_eye_in_hand_image" in oracle_model_input_obs
+                        else wrist_frame
+                    )
+                    agent_input = legacy.resize_video_frame(model_agent_src, int(args.model_input_video_size))
                     if str(args.model_input_video_layout) == "dual":
-                        wrist_input = legacy.resize_video_frame(wrist_frame, int(args.model_input_video_size))
+                        wrist_input = legacy.resize_video_frame(model_wrist_src, int(args.model_input_video_size))
                         model_input_writer.append_data(
                             np.ascontiguousarray(np.concatenate([agent_input, wrist_input], axis=1))
                         )
@@ -967,6 +1003,7 @@ class RealtimeEpisode:
                 if cur_dist is not None and (min_eef_target_dist_m is None or cur_dist < min_eef_target_dist_m):
                     min_eef_target_dist_m = float(cur_dist)
                 policy_obs = obs
+                oracle_model_input_obs = None
                 if (
                     oracle_mode != "none"
                     and actions.queue_len == 0
@@ -983,6 +1020,7 @@ class RealtimeEpisode:
                         use_oracle = False
                     if use_oracle:
                         policy_obs = self._render_oracle_future_obs(env, obs, oracle_steps)
+                        oracle_model_input_obs = policy_obs
                         oracle_replans_used += 1
                 packet = ObservationPacket(
                     episode_id=str(item["item_id"]),
