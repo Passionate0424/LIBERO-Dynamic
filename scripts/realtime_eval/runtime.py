@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import os
 import time
@@ -419,6 +420,52 @@ def _step_with_robot_hold(
         sim.step = original_step
 
 
+def _min_eef_target_distance(
+    env: Any,
+    obs: dict[str, Any],
+    target_entries: list[dict[str, Any]],
+) -> float | None:
+    eef_pos = obs.get("robot0_eef_pos")
+    if eef_pos is None:
+        return None
+    eef_arr = np.asarray(eef_pos, dtype=float).reshape(-1)
+    if eef_arr.size < 3 or not np.all(np.isfinite(eef_arr[:3])):
+        return None
+    min_dist: float | None = None
+    for entry in target_entries:
+        name = str(entry.get("target_object_name") or entry.get("object_name") or "")
+        if not name:
+            continue
+        pose = _object_pose(env, name, entry)
+        obj_pos = pose.get("body_pos") or pose.get("qpos")
+        if obj_pos is None:
+            continue
+        obj_arr = np.asarray(obj_pos, dtype=float).reshape(-1)
+        if obj_arr.size < 3 or not np.all(np.isfinite(obj_arr[:3])):
+            continue
+        dist = float(np.linalg.norm(eef_arr[:3] - obj_arr[:3]))
+        if min_dist is None or dist < min_dist:
+            min_dist = dist
+    return min_dist
+
+
+_DYNAMIC_ATTR_SNAPSHOT_KEYS = (
+    "dynamic_step_idx",
+    "dynamic_motion_elapsed_seconds",
+    "dynamic_motion_position_m",
+    "dynamic_motion_direction_sign",
+    "dynamic_motion_offset_xyz",
+    "dynamic_multi_target_states",
+    "dynamic_fixture_body_state",
+    "dynamic_surface_velocity_step_mps",
+    "dynamic_surface_velocity_step_hook_count",
+    "pending_inference_latency_seconds",
+    "pending_inference_latency_notified",
+    "dynamic_episode_active",
+    "dynamic_episode_finalized",
+)
+
+
 class RealtimeEpisode:
     def __init__(self, item: dict[str, Any], args: argparse.Namespace, worker_slot: int = 0) -> None:
         self.item = item
@@ -531,6 +578,96 @@ class RealtimeEpisode:
             return 0.0
         notify_latency(duration)
         return duration
+
+    def _snapshot_oracle_state(self, env: Any) -> dict[str, Any]:
+        env_attrs: dict[str, Any] = {}
+        for attr in _DYNAMIC_ATTR_SNAPSHOT_KEYS:
+            if hasattr(env, attr):
+                env_attrs[attr] = copy.deepcopy(getattr(env, attr))
+        return {
+            "sim_state": copy.deepcopy(env.sim.get_state()),
+            "preview_elapsed": float(self.preview_elapsed),
+            "preview_states": copy.deepcopy(self.preview_states),
+            "env_attrs": env_attrs,
+        }
+
+    def _restore_oracle_state(self, env: Any, snap: dict[str, Any]) -> None:
+        env.sim.set_state(copy.deepcopy(snap["sim_state"]))
+        env.sim.forward()
+        self.preview_elapsed = float(snap["preview_elapsed"])
+        self.preview_states = copy.deepcopy(snap["preview_states"])
+        for attr, val in snap["env_attrs"].items():
+            setattr(env, attr, copy.deepcopy(val))
+        if self.use_preview:
+            env.dynamic_multi_target_states = self.preview_states
+
+    def _render_oracle_future_obs(
+        self,
+        env: Any,
+        obs: dict[str, Any],
+        future_steps: int,
+    ) -> dict[str, Any]:
+        if int(future_steps) <= 0:
+            return obs
+        snap = self._snapshot_oracle_state(env)
+        hold_state = _capture_robot_hold_state(env)
+        sim = env.sim
+        original_step = sim.step
+        original_finalize = getattr(env, "_finalize_dynamic_episode", None)
+
+        def _held_sim_step(*args: Any, **kwargs: Any) -> Any:
+            _restore_robot_hold_state(env, hold_state, zero_velocity=True)
+            result = original_step(*args, **kwargs)
+            _restore_robot_hold_state(env, hold_state, zero_velocity=True)
+            return result
+
+        try:
+            sim.step = _held_sim_step
+            if original_finalize is not None:
+                setattr(env, "_finalize_dynamic_episode", lambda *a, **kw: None)
+            _restore_robot_hold_state(env, hold_state, zero_velocity=True)
+            if self.use_preview:
+                if legacy.preview_advance_physical_dynamic_time is None:
+                    raise RuntimeError("preview continuous-physics advance unavailable")
+                duration = float(future_steps) / float(self.args.control_freq)
+                advanced = legacy.preview_advance_physical_dynamic_time(
+                    env,
+                    self.preview_states,
+                    self.preview_elapsed,
+                    duration,
+                    on_substep=None,
+                )
+                self.preview_elapsed += float(advanced)
+                legacy.update_preview_state_offsets(self.preview_states, self.preview_elapsed)
+                env.dynamic_multi_target_states = self.preview_states
+            else:
+                if hasattr(env, "pending_inference_latency_notified"):
+                    env.pending_inference_latency_notified = False
+                if hasattr(env, "pending_inference_latency_seconds"):
+                    env.pending_inference_latency_seconds = None
+                zero_action = np.zeros((legacy.action_dim(env),), dtype=np.float32)
+                for _ in range(int(future_steps)):
+                    env.step(zero_action)
+            _restore_robot_hold_state(env, hold_state, zero_velocity=True)
+            obs_future = _safe_obs(env, None)
+            out_obs = {
+                key: np.array(value, copy=True) if hasattr(value, "shape") else value
+                for key, value in obs.items()
+            }
+            for key, value in obs_future.items():
+                if str(key).endswith("_image") and hasattr(value, "shape"):
+                    out_obs[key] = np.array(value, copy=True)
+            return out_obs
+        finally:
+            sim.step = original_step
+            if original_finalize is not None:
+                setattr(env, "_finalize_dynamic_episode", original_finalize)
+            self._restore_oracle_state(env, snap)
+            restored_qpos = np.asarray(env.sim.get_state().qpos, dtype=float)
+            saved_qpos = np.asarray(snap["sim_state"].qpos, dtype=float)
+            max_err = float(np.max(np.abs(restored_qpos - saved_qpos))) if restored_qpos.size else 0.0
+            if max_err > 1e-10:
+                raise RuntimeError(f"Oracle snapshot restore drift too large: {max_err}")
 
     def _setup_world(self, env: Any, init_state: np.ndarray) -> tuple[dict[str, Any], int, int, int, list[dict[str, Any]]]:
         obs = env.reset()
@@ -699,6 +836,16 @@ class RealtimeEpisode:
         prev_chunk_id: int | None = None
         action_l2_samples: list[float] = []
         action_delta_l2_samples: list[float] = []
+        min_eef_target_dist_m: float | None = None
+        gripper_closed_ever = False
+        oracle_replans_used = 0
+        oracle_mode = str(getattr(args, "oracle_future_obs_mode", "none"))
+        oracle_steps = int(
+            args.replan_steps
+            if getattr(args, "oracle_future_steps", None) is None
+            else args.oracle_future_steps
+        )
+        oracle_switch_dist = float(getattr(args, "oracle_future_switch_dist", 0.05))
         try:
             env = OffScreenRenderEnv(
                 bddl_file_name=str(bddl),
@@ -816,12 +963,33 @@ class RealtimeEpisode:
                 next_video_sample_s += 1.0 / float(args.video_fps)
 
             while step_count < int(args.max_steps) and not (success and bool(args.stop_on_success)):
+                cur_dist = _min_eef_target_distance(env, obs, trace_target_entries)
+                if cur_dist is not None and (min_eef_target_dist_m is None or cur_dist < min_eef_target_dist_m):
+                    min_eef_target_dist_m = float(cur_dist)
+                policy_obs = obs
+                if (
+                    oracle_mode != "none"
+                    and actions.queue_len == 0
+                    and str(args.control_mode) in {"sync_hold", "hold_latency"}
+                ):
+                    grasped_now = bool(
+                        len(actions.last_action) > 0
+                        and float(actions.last_action[-1]) > 0.5
+                        and cur_dist is not None
+                        and cur_dist < 0.025
+                    )
+                    use_oracle = not grasped_now
+                    if oracle_mode == "approach_only" and cur_dist is not None and cur_dist <= oracle_switch_dist:
+                        use_oracle = False
+                    if use_oracle:
+                        policy_obs = self._render_oracle_future_obs(env, obs, oracle_steps)
+                        oracle_replans_used += 1
                 packet = ObservationPacket(
                     episode_id=str(item["item_id"]),
                     step_idx=int(step_count),
                     sim_time_s=float(rollout_sim_time_s),
                     language=str(task.language),
-                    obs=obs,
+                    obs=policy_obs,
                     queue_len=actions.queue_len,
                     last_action=np.array(actions.last_action, copy=True),
                 )
@@ -853,6 +1021,8 @@ class RealtimeEpisode:
                     sync_latency_elapsed_s += float(applied_latency)
                     rollout_sim_time_s += float(applied_latency)
                 action, original_action, source, underflow, chunk_id, q_before, q_after = actions.next_action()
+                if len(action) > 0 and float(action[-1]) > 0.5:
+                    gripper_closed_ever = True
                 action_start_sim_time_s = float(rollout_sim_time_s)
                 env_step_start_sim_time_s = action_start_sim_time_s
                 if not self.use_preview:
@@ -936,6 +1106,15 @@ class RealtimeEpisode:
                             "chunk_id": chunk_id,
                             "replan_boundary": bool(chunk_id is not None and chunk_id != prev_chunk_id),
                             "success": bool(success),
+            "oracle_future_obs_mode": oracle_mode,
+            "oracle_future_steps": int(oracle_steps),
+            "oracle_future_switch_dist": float(oracle_switch_dist),
+            "oracle_future_replans_used": int(oracle_replans_used),
+            "oracle_diagnostics": {
+                "min_eef_target_dist_m": _round_scalar(min_eef_target_dist_m),
+                "reached_3cm": bool(min_eef_target_dist_m is not None and min_eef_target_dist_m < 0.03),
+                "gripper_closed_ever": bool(gripper_closed_ever),
+            },
                             "diagnostics_ok": diag_ok,
                             "executed_action": _jsonable_array(action),
                             "original_action": _jsonable_array(original_action),

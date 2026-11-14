@@ -393,6 +393,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--platform-settle-steps", type=int, default=20)
     parser.add_argument("--realign-after-platform-settle", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--preview-compatible-eval", action=argparse.BooleanOptionalAction, default=True)
+    parser.add_argument(
+        "--oracle-future-obs-mode",
+        choices=("none", "always", "approach_only"),
+        default="none",
+        help="Diagnostic mode: replace policy input images with robot-held future observation o_{t+K}.",
+    )
+    parser.add_argument(
+        "--oracle-future-steps",
+        type=int,
+        default=None,
+        help="Future lookahead steps K for oracle future observation (defaults to --replan-steps).",
+    )
+    parser.add_argument(
+        "--oracle-future-switch-dist",
+        type=float,
+        default=0.05,
+        help="Distance threshold (m) to switch back to real o_t in approach_only mode.",
+    )
     parser.add_argument("--preview-compatible-scope", choices=("fragile", "all"), default="fragile")
     parser.add_argument("--preview-compatible-settle-steps", type=int, default=80)
 
