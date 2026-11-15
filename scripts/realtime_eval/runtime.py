@@ -431,19 +431,51 @@ def _min_eef_target_distance(
     eef_arr = np.asarray(eef_pos, dtype=float).reshape(-1)
     if eef_arr.size < 3 or not np.all(np.isfinite(eef_arr[:3])):
         return None
+    model = env.sim.model
+    data = env.sim.data
+    target_map = _target_geom_id_map(env, target_entries)
+    col_geom_ids: set[int] = set()
+    for gids in target_map.values():
+        cols = {
+            int(g)
+            for g in gids
+            if int(model.geom_contype[int(g)]) != 0 or int(model.geom_conaffinity[int(g)]) != 0
+        }
+        col_geom_ids.update(cols if cols else {int(g) for g in gids})
+    if not col_geom_ids:
+        return None
+    ncon = int(data.ncon)
+    for idx in range(ncon):
+        contact = data.contact[idx]
+        g1 = int(contact.geom1)
+        g2 = int(contact.geom2)
+        if (g1 in col_geom_ids and _is_robot_geom(env, g2)) or (
+            g2 in col_geom_ids and _is_robot_geom(env, g1)
+        ):
+            return 0.0
+    p = eef_arr[:3]
     min_dist: float | None = None
-    for entry in target_entries:
-        name = str(entry.get("target_object_name") or entry.get("object_name") or "")
-        if not name:
-            continue
-        pose = _object_pose(env, name, entry)
-        obj_pos = pose.get("body_pos") or pose.get("qpos")
-        if obj_pos is None:
-            continue
-        obj_arr = np.asarray(obj_pos, dtype=float).reshape(-1)
-        if obj_arr.size < 3 or not np.all(np.isfinite(obj_arr[:3])):
-            continue
-        dist = float(np.linalg.norm(eef_arr[:3] - obj_arr[:3]))
+    for g in sorted(col_geom_ids):
+        c = np.asarray(data.geom_xpos[g], dtype=float).reshape(3)
+        R = np.asarray(data.geom_xmat[g], dtype=float).reshape(3, 3)
+        s = np.asarray(model.geom_size[g], dtype=float).reshape(-1)
+        gtype = int(model.geom_type[g])
+        if gtype == 6:
+            u = R.T @ (p - c)
+            dist = float(np.linalg.norm(np.maximum(np.abs(u) - s[:3], 0.0)))
+        elif gtype == 2:
+            dist = float(max(np.linalg.norm(p - c) - float(s[0]), 0.0))
+        elif gtype == 5:
+            u = R.T @ (p - c)
+            dr = max(float(np.hypot(u[0], u[1])) - float(s[0]), 0.0)
+            dz = max(abs(float(u[2])) - float(s[1]), 0.0)
+            dist = float(np.hypot(dr, dz))
+        elif gtype == 3:
+            u = R.T @ (p - c)
+            zc = float(np.clip(u[2], -float(s[1]), float(s[1])))
+            dist = float(max(np.linalg.norm([u[0], u[1], u[2] - zc]) - float(s[0]), 0.0))
+        else:
+            dist = float(max(np.linalg.norm(p - c) - float(model.geom_rbound[g]), 0.0))
         if min_dist is None or dist < min_dist:
             min_dist = dist
     return min_dist
