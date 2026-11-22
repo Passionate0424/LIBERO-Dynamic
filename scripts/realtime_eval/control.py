@@ -14,6 +14,7 @@ CONTROL_MODE_CHOICES = (
     "sync_hold",
     "async_queue",
     "rtc_queue",
+    "e006",
     "vlash_future_state",
     "hold_latency",
     "naive_async_queue",
@@ -732,6 +733,10 @@ def build_policy_controller(
     vlash_measured_latency_seconds: float | None = None,
 ) -> PolicyController:
     canonical_mode = MODE_ALIASES.get(str(mode), str(mode))
+    if canonical_mode == "e006":
+        from .strategies.e006 import E006Controller
+
+        return E006Controller(policy, language, control_freq, latency_sampler)
     if canonical_mode == "sync_hold":
         from .strategies.sync_hold import SyncHoldController
 
