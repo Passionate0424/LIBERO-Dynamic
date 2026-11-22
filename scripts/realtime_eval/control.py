@@ -15,6 +15,7 @@ CONTROL_MODE_CHOICES = (
     "async_queue",
     "rtc_queue",
     "e006",
+    "e006_dual",
     "vlash_future_state",
     "hold_latency",
     "naive_async_queue",
@@ -83,6 +84,14 @@ class ActionRuntime:
     @property
     def queue_len(self) -> int:
         return len(self._queue)
+
+    def replace_front_actions(self, commands: np.ndarray) -> None:
+        """更新即将执行的动作，保留基础动作和队列来源。"""
+        if commands.shape != (len(commands), self.action_dim) or len(commands) > self.queue_len:
+            raise ValueError("快修动作形状或长度与现有队列不一致。")
+        for index, command in enumerate(commands):
+            _, original, chunk_id = self._queue[index]
+            self._queue[index] = (np.array(command, dtype=np.float32, copy=True), original, chunk_id)
 
     def enqueue(self, packet: ActionChunkPacket) -> int:
         actions = np.asarray(packet.actions, dtype=np.float32)
@@ -737,6 +746,10 @@ def build_policy_controller(
         from .strategies.e006 import E006Controller
 
         return E006Controller(policy, language, control_freq, latency_sampler)
+    if canonical_mode == "e006_dual":
+        from .strategies.e006_dual import E006DualController
+
+        return E006DualController(policy, language, control_freq, latency_sampler)
     if canonical_mode == "sync_hold":
         from .strategies.sync_hold import SyncHoldController
 

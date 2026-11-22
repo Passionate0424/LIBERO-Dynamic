@@ -1192,6 +1192,13 @@ class RealtimeEpisode:
                             ),
                         }
                     )
+                    if controller.name == "e006_dual":
+                        from .strategies.e006_contacts import observe_grasp
+
+                        step_records[-1].update(
+                            eef_target_dist_before_m=cur_dist,
+                            e006_contacts=observe_grasp(env, trace_target_geom_ids, _is_robot_geom, _geom_name),
+                        )
                 prev_action = np.array(action, copy=True)
                 prev_chunk_id = chunk_id
                 if not bool(args.record_latency_frames) and (
