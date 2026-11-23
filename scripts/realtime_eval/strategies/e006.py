@@ -14,8 +14,8 @@ class E006Controller(PolicyController):
     name = "e006"
 
     def __init__(self, policy, language, control_freq, latency_sampler):
-        if control_freq != 20 or latency_sampler.source != "fixed" or latency_sampler.fixed_seconds not in (0.2, 0.3):
-            raise ValueError("E006 需要 20 Hz、200 ms 或 300 ms 固定注入延迟。")
+        if control_freq != 20 or latency_sampler.source != "fixed" or latency_sampler.fixed_seconds not in (0.0, 0.2, 0.3):
+            raise ValueError("E006 需要 20 Hz、0 ms、200 ms 或 300 ms 固定注入延迟。")
         if policy.server_metadata.get("policy") != "e006_slow":
             raise ValueError("评测服务没有声明 E006 慢环。")
         self.policy = policy
@@ -44,6 +44,8 @@ class E006Controller(PolicyController):
                                obs["robot0_gripper_qpos"])).astype(np.float32)
 
     def _lock_prefix(self, step, actions):
+        if not self.delay:
+            return np.empty((0, actions.action_dim), dtype=np.float32)
         queued = actions.snapshot_actions()
         current = np.array(actions.last_action if actions.empty_action == "hold" else actions.zero_action, copy=True)
         committed = []
@@ -78,7 +80,7 @@ class E006Controller(PolicyController):
         live = response["live_main"][..., :13]
         for predicted in self.future.pop(step, []):
             self.latent_mse.append(float(np.square(live - predicted).mean()))
-        for slot, horizon in enumerate((4, 8, 12)):
+        for slot, horizon in enumerate((4, 8, 12, 16)):
             self.future[step + horizon].append(response["future_main"][:, slot, :, :13])
         available = step + self.delay
         if self.policy.server_metadata["group"] != "A0":
@@ -102,6 +104,10 @@ class E006Controller(PolicyController):
             ready.append(chunk)
         if step and step % 4 == 0:
             self._send(packet, actions, state)
+            if not self.delay:
+                chunk = self.pending.popleft()
+                actions.replace_with_delay_aware_merge(chunk, drop_prefix=0)
+                ready.append(chunk)
 
         if actions.queue_len:
             self.started = True
