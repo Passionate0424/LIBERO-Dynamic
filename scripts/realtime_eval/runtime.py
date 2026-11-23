@@ -1192,7 +1192,7 @@ class RealtimeEpisode:
                             ),
                         }
                     )
-                    if controller.name == "e006_dual":
+                    if controller.name in {"e006", "e006_dual"}:
                         from .strategies.e006_contacts import observe_grasp
 
                         step_records[-1].update(
