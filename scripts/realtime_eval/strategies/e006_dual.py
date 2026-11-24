@@ -41,6 +41,8 @@ class E006DualController(PolicyController):
     @staticmethod
     def prefix(actions):
         queued = actions.snapshot_actions()[:4]
+        if not len(queued) and not actions.executed_queue_actions:
+            return np.empty((0, actions.action_dim), dtype=np.float32)
         last = queued[-1] if len(queued) else E006DualController.current_action(actions)
         return np.concatenate((queued.reshape(-1, actions.action_dim), np.repeat(last[None], 4 - len(queued), axis=0)))
 
