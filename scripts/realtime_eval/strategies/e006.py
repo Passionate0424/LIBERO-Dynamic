@@ -37,6 +37,7 @@ class E006Controller(PolicyController):
         self.steady_underflow = 0
         self.started = False
         self.checked_actions = 0
+        self.startup_prefix_len = None
 
     @staticmethod
     def _state(obs):
@@ -47,7 +48,7 @@ class E006Controller(PolicyController):
         if not self.delay:
             return np.empty((0, actions.action_dim), dtype=np.float32)
         queued = actions.snapshot_actions()
-        current = np.array(actions.last_action if actions.empty_action == "hold" else actions.zero_action, copy=True)
+        current = actions.last_action if actions.empty_action == "hold" and actions.executed_queue_actions else None
         committed = []
         for offset in range(self.delay):
             time = step + offset
@@ -57,18 +58,23 @@ class E006Controller(PolicyController):
                 index = time - packet.available_step_idx
                 if 0 <= index < len(packet.actions):
                     candidate = packet.actions[index]
+            if candidate is None or candidate[-1] not in (-1, 1):
+                break
             current = self.locked.setdefault(time, candidate.copy())
             committed.append(current)
-        return np.stack(committed)
+        return np.asarray(committed, dtype=np.float32).reshape(-1, actions.action_dim)
 
     def _send(self, packet, actions, state):
         step = packet.step_idx
         main, wrist = zip(*self.frames, strict=True)
         started = perf_counter()
+        committed = self._lock_prefix(step, actions)
+        if self.startup_prefix_len is None:
+            self.startup_prefix_len = len(committed)
         response = self.policy.client.infer({
             "prompt": self.language, "first_frame": step + 1 - len(self.frames),
             "main": np.stack(main), "wrist": np.stack(wrist), "state": state,
-            "committed": self._lock_prefix(step, actions),
+            "committed": committed,
         })
         elapsed = perf_counter() - started
         self.frames.clear()
@@ -129,4 +135,5 @@ class E006Controller(PolicyController):
         return {"controller": self.name, "policy_requests": len(self.latencies), "latency_s": self.latencies,
                 "slow_ms": self.slow_ms, "delay_steps": self.delay, "steady_steps": self.steady_steps,
                 "steady_underflow": self.steady_underflow, "checked_actions": self.checked_actions,
-                "latent_mse": self.latent_mse, "proprio_mae": self.proprio_mae}
+                "latent_mse": self.latent_mse, "proprio_mae": self.proprio_mae,
+                "startup_prefix_len": self.startup_prefix_len}
