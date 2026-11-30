@@ -15,9 +15,9 @@ class E006Controller(PolicyController):
 
     def __init__(self, policy, language, control_freq, latency_sampler):
         if control_freq != 20 or latency_sampler.source != "fixed" or latency_sampler.fixed_seconds not in (0.0, 0.2, 0.3):
-            raise ValueError("E006 需要 20 Hz、0 ms、200 ms 或 300 ms 固定注入延迟。")
+            raise ValueError("E008 需要 20 Hz、0 ms、200 ms 或 300 ms 固定注入延迟。")
         if policy.server_metadata.get("policy") != "e006_slow":
-            raise ValueError("评测服务没有声明 E006 慢环。")
+            raise ValueError("评测服务没有声明慢环策略。")
         self.policy = policy
         self.language = language
         self.delay = int(round(control_freq * latency_sampler.fixed_seconds))
@@ -28,11 +28,9 @@ class E006Controller(PolicyController):
         self.pending = deque()
         self.locked = {}
         self.future = defaultdict(list)
-        self.proprio = {}
         self.latencies = []
         self.slow_ms = []
         self.latent_mse = []
-        self.proprio_mae = []
         self.steady_steps = 0
         self.steady_underflow = 0
         self.started = False
@@ -80,7 +78,7 @@ class E006Controller(PolicyController):
         self.frames.clear()
         action = response["actions"]
         if action.shape != (16, actions.action_dim) or not np.isfinite(action).all():
-            raise RuntimeError("E006 服务未返回完整的 16 步有限动作。")
+            raise RuntimeError("慢环服务未返回完整的 16 步有限动作。")
         self.latencies.append(elapsed)
         self.slow_ms.append(float(response["slow_ms"]))
         live = response["live_main"][..., :13]
@@ -89,8 +87,6 @@ class E006Controller(PolicyController):
         for slot, horizon in enumerate((4, 8, 12, 16)):
             self.future[step + horizon].append(response["future_main"][:, slot, :, :13])
         available = step + self.delay
-        if self.policy.server_metadata["group"] != "A0":
-            self.proprio[available] = response["proprio_prediction"]
         self.pending.append(ActionChunkPacket(
             packet.episode_id, len(self.latencies), step, step, available, elapsed, action[self.delay:], self.name,
             metadata={"dropped_prefix": self.delay, "slow_ms": self.slow_ms[-1]},
@@ -101,8 +97,6 @@ class E006Controller(PolicyController):
         self.frames.append(tuple(np.ascontiguousarray(packet.obs[key][::-1, ::-1]) for key in
                                  ("agentview_image", "robot0_eye_in_hand_image")))
         state = self._state(packet.obs)
-        if step in self.proprio:
-            self.proprio_mae.append(np.abs(self.proprio.pop(step) - state).tolist())
         ready = []
         while self.pending and self.pending[0].available_step_idx == step:
             chunk = self.pending.popleft()
@@ -135,5 +129,4 @@ class E006Controller(PolicyController):
         return {"controller": self.name, "policy_requests": len(self.latencies), "latency_s": self.latencies,
                 "slow_ms": self.slow_ms, "delay_steps": self.delay, "steady_steps": self.steady_steps,
                 "steady_underflow": self.steady_underflow, "checked_actions": self.checked_actions,
-                "latent_mse": self.latent_mse, "proprio_mae": self.proprio_mae,
-                "startup_prefix_len": self.startup_prefix_len}
+                "latent_mse": self.latent_mse, "startup_prefix_len": self.startup_prefix_len}
