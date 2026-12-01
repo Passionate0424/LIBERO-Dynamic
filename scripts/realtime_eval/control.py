@@ -16,6 +16,7 @@ CONTROL_MODE_CHOICES = (
     "rtc_queue",
     "e006",
     "e006_dual",
+    "e008_dual",
     "vlash_future_state",
     "hold_latency",
     "naive_async_queue",
@@ -750,6 +751,10 @@ def build_policy_controller(
         from .strategies.e006_dual import E006DualController
 
         return E006DualController(policy, language, control_freq, latency_sampler)
+    if canonical_mode == "e008_dual":
+        from .strategies.e008_dual import E008DualController
+
+        return E008DualController(policy, language, control_freq, latency_sampler)
     if canonical_mode == "sync_hold":
         from .strategies.sync_hold import SyncHoldController
 
