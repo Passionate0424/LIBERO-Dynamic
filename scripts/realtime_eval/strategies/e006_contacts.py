@@ -20,5 +20,7 @@ def observe_grasp(env, target_ids, is_robot_geom, geom_name):
                 state[name]["touches_plate"] |= other in plate
     return {name: {"touches_robot": values["touches_robot"],
                    "touches_plate": values["touches_plate"],
+                   "dual_finger": len(values["fingers"]) == 2,
+                   "supported": values["supported"],
                    "dual_finger_unsupported": len(values["fingers"]) == 2 and not values["supported"]}
             for name, values in state.items()}
