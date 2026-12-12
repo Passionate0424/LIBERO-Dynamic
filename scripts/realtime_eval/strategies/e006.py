@@ -79,6 +79,8 @@ class E006Controller(PolicyController):
         action = response["actions"]
         if action.shape != (16, actions.action_dim) or not np.isfinite(action).all():
             raise RuntimeError("慢环服务未返回完整的 16 步有限动作。")
+        if not self.latencies:
+            print("[e015-ready] first valid slow action response", flush=True)
         self.latencies.append(elapsed)
         self.slow_ms.append(float(response["slow_ms"]))
         live = response["live_main"][..., :13]
