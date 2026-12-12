@@ -8,6 +8,10 @@ from eval_dynamic_libero_style import _quat2axisangle
 from ..control import ActionChunkPacket, PolicyController
 
 
+class E006ControlContractError(RuntimeError):
+    """控制配置或动作违反慢环协议。"""
+
+
 class E006Controller(PolicyController):
     """按控制步交付慢环动作，并保留已提交动作的执行顺序。"""
 
@@ -15,9 +19,9 @@ class E006Controller(PolicyController):
 
     def __init__(self, policy, language, control_freq, latency_sampler):
         if control_freq != 20 or latency_sampler.source != "fixed" or latency_sampler.fixed_seconds not in (0.0, 0.2, 0.3):
-            raise ValueError("E008 需要 20 Hz、0 ms、200 ms 或 300 ms 固定注入延迟。")
+            raise E006ControlContractError("E008 需要 20 Hz、0 ms、200 ms 或 300 ms 固定注入延迟。")
         if policy.server_metadata.get("policy") != "e006_slow":
-            raise ValueError("评测服务没有声明慢环策略。")
+            raise E006ControlContractError("评测服务没有声明慢环策略。")
         self.policy = policy
         self.language = language
         self.delay = int(round(control_freq * latency_sampler.fixed_seconds))
@@ -78,7 +82,7 @@ class E006Controller(PolicyController):
         self.frames.clear()
         action = response["actions"]
         if action.shape != (16, actions.action_dim) or not np.isfinite(action).all():
-            raise RuntimeError("慢环服务未返回完整的 16 步有限动作。")
+            raise E006ControlContractError("慢环服务未返回完整的 16 步有限动作。")
         if not self.latencies:
             print("[e015-ready] first valid slow action response", flush=True)
         self.latencies.append(elapsed)
@@ -123,7 +127,7 @@ class E006Controller(PolicyController):
             else:
                 actual = actions.last_action if actions.empty_action == "hold" else actions.zero_action
             if not np.array_equal(actual, expected):
-                raise RuntimeError(f"控制步 {step} 的待执行动作与已锁定动作不一致。")
+                raise E006ControlContractError(f"控制步 {step} 的待执行动作与已锁定动作不一致。")
             self.checked_actions += 1
         return ready
 
