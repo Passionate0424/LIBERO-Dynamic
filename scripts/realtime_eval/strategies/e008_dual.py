@@ -27,6 +27,7 @@ class E008DualController(PolicyController):
         self.slow_ms = []
         self.slow_requests = []
         self.fast_ms = []
+        self.close_pose_changes = []
         self.checkpoints = []
         self.started = False
         self.steady_steps = 0
@@ -76,6 +77,8 @@ class E008DualController(PolicyController):
         elapsed = perf_counter() - started
 
         if response["fast_ms"] is not None:
+            if not self.fast_ms:
+                print("[e009-ready] first live fast action response", flush=True)
             self.fast_ms.append(float(response["fast_ms"]))
         if response["score"] is not None:
             cp = dict(
@@ -123,6 +126,12 @@ class E008DualController(PolicyController):
             actions.replace_front_actions(response["fast_action"][None])
 
         actual = self.current_action(actions)
+        change = response.get("close_pose")
+        if change is not None:
+            if (change["step"] != step or change["prior_closed"] != self.closed_streak
+                    or actual[-1] != change["actual_grip"] or not np.array_equal(actual[:3], response["fast_action"][:3])):
+                raise RuntimeError(f"控制步 {step} 的闭爪位置修正未进入实际执行队列。")
+            self.close_pose_changes.append(change)
         if self.locked:
             expected_locked = self.locked.popleft()
             if actual[-1] != expected_locked[-1]:
@@ -153,4 +162,5 @@ class E008DualController(PolicyController):
             steady_underflow=self.steady_underflow,
             checkpoints=self.checkpoints,
             slow_request_steps=self.slow_requests,
+            close_pose_changes=self.close_pose_changes,
         )
