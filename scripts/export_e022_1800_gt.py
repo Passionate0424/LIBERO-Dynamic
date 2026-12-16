@@ -399,11 +399,9 @@ def process_one_episode(
             if M > 0:
                 pos_m = sim.data.body_xpos[obj_bids]
                 quat_m = sim.data.body_xquat[obj_bids]
-                vel_m = sim.data.body_xvelp[obj_bids]
                 uv_m, dep_m = project_world_to_mp4(pos_m, k_mp4, w2c)
                 obj_pos_3d[t] = pos_m.astype(np.float32)
                 obj_quat_wxyz[t] = quat_m.astype(np.float32)
-                obj_vel_3d[t] = vel_m.astype(np.float32)
                 obj_uv_mp4[t] = uv_m.astype(np.float32)
                 obj_depth_m[t] = dep_m.astype(np.float32)
 
@@ -422,6 +420,11 @@ def process_one_episode(
         replay_success = bool(env.check_success())
     finally:
         env.close()
+
+    # Exact 3D velocity from frame-to-frame position difference (valid for both physical & kinematic carriers)
+    if M > 0 and T_len > 1:
+        obj_vel_3d[:-1] = (obj_pos_3d[1:] - obj_pos_3d[:-1]) * 20.0
+        obj_vel_3d[-1] = obj_vel_3d[-2]
 
     # Smooth sustained grasp (fill <=2-frame contact flicker while closed & near EEF)
     for m_idx in range(M):
