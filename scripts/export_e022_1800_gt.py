@@ -125,10 +125,10 @@ def resolve_tracked_objects(model: Any, item: dict[str, Any], bddl_path: Path, l
         seen_bids.add(bid)
 
         is_dyn = (bname in dyn_names) or (base in dyn_names)
-        if (bname in bddl_receps) or (base in bddl_receps) or (bname in dyn_recep) or (base in dyn_recep):
+        if (bname in bddl_targets) or (base in bddl_targets):
+            role = 1  # target grasp object (BDDL goal subject takes priority over generic receptacle keywords like 'bowl')
+        elif (bname in bddl_receps) or (base in bddl_receps) or (bname in dyn_recep) or (base in dyn_recep):
             role = 2  # receptacle
-        elif (bname in bddl_targets) or (base in bddl_targets):
-            role = 1  # target grasp object
         elif is_dyn:
             role = 2 if any(k in base.lower() for k in RECEPTACLE_KEYWORDS) else 1
         else:
