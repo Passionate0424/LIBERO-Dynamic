@@ -567,8 +567,11 @@ def process_one_episode(
     ego_dt1_valid_px = int(ego_valid_dt1.sum())
     ego_dt4_valid_px = int(ego_valid_dt4.sum())
     ego_dt1_mean_rob = float(np.abs(ego_flow_dt1).mean(axis=1)[ego_valid_dt1].mean()) if ego_dt1_valid_px > 0 else None
+    free_4slot_valid_windows = int(free_moving_4slot.any(axis=1).sum())
     tgt_vis_frames = int((target_mask_56 > 0).any(axis=(1, 2)).sum())
     rec_vis_frames = int((receptacle_mask_56 > 0).any(axis=(1, 2)).sum())
+    tgt_vis_aligned_frames = int((target_mask_56[:v_end] > 0).any(axis=(1, 2)).sum())
+    rec_vis_aligned_frames = int((receptacle_mask_56[:v_end] > 0).any(axis=(1, 2)).sum())
     meta = {
         "suite": suite,
         "episode_index": int(rec["episode_index"]),
@@ -592,8 +595,11 @@ def process_one_episode(
         "ego_valid_dt1_pixels": ego_dt1_valid_px,
         "ego_valid_dt4_pixels": ego_dt4_valid_px,
         "ego_flow_dt1_abs_mean_robot_px": round(ego_dt1_mean_rob, 4) if ego_dt1_mean_rob is not None else None,
+        "free_4slot_valid_windows": free_4slot_valid_windows,
         "target_roi_visible_frames": tgt_vis_frames,
         "receptacle_roi_visible_frames": rec_vis_frames,
+        "target_roi_visible_aligned_frames": tgt_vis_aligned_frames,
+        "receptacle_roi_visible_aligned_frames": rec_vis_aligned_frames,
     }
     tmp_json = json_out.with_suffix(".tmp.json")
     tmp_json.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -698,10 +704,11 @@ def main() -> None:
             "all_pos_mean_m_median": round(float(np.median([m["all_pos_mean_m"] for m in sm])), 6),
             "usable_frame_ratio": round(float(sum(m["valid_until_frame"] for m in sm if m["aligned_ok"]) / max(1, sum(m["T"] for m in sm))), 4),
             "usable_strict_frame_ratio": round(float(sum(m["valid_until_frame"] for m in sm if m["strict_aligned_success"]) / max(1, sum(m["T"] for m in sm))), 4),
-            "ego_dt1_valid_ep_count": sum(1 for m in sm if m["ego_valid_dt1_pixels"] > 0),
-            "ego_dt4_valid_ep_count": sum(1 for m in sm if m["ego_valid_dt4_pixels"] > 0),
-            "target_roi_visible_ep_count": sum(1 for m in sm if m["target_roi_visible_frames"] > 0),
-            "receptacle_roi_visible_ep_count": sum(1 for m in sm if m["receptacle_roi_visible_frames"] > 0),
+            "aligned_ego_dt1_valid_ep_count": sum(1 for m in sm if m["aligned_ok"] and m["ego_valid_dt1_pixels"] > 0),
+            "aligned_ego_dt4_valid_ep_count": sum(1 for m in sm if m["aligned_ok"] and m["ego_valid_dt4_pixels"] > 0),
+            "aligned_free_4slot_valid_ep_count": sum(1 for m in sm if m["aligned_ok"] and m["free_4slot_valid_windows"] > 0),
+            "aligned_target_roi_visible_ep_count": sum(1 for m in sm if m["aligned_ok"] and m["target_roi_visible_aligned_frames"] > 0),
+            "aligned_receptacle_roi_visible_ep_count": sum(1 for m in sm if m["aligned_ok"] and m["receptacle_roi_visible_aligned_frames"] > 0),
         }
     summary = {
         "total_episodes": len(all_metas),
