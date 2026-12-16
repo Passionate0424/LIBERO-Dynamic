@@ -227,20 +227,29 @@ def compute_stage_labels(gripper_contact: np.ndarray, grasped: np.ndarray, obj_r
             stage[last_c + 1 :] = 3
         return stage
 
-    # Pick-and-place (supports 1 or 2 objects): transport ONLY when grasped; gap between objects stays approach/place
+    # Pick-and-place (supports 1 or 2 objects): transport ONLY when grasped;
+    # empty-handed transit between object 1 release and object 2 approach returns to 0 (approach).
+    g_steps = np.where(any_grasped)[0]
+    last_g = int(g_steps[-1])
     ever_grasped = False
+    frames_since_release = 0
     for t in range(T_len):
         if any_grasped[t]:
-            if not ever_grasped or (t > 0 and not any_grasped[t - 1]):
+            if (not ever_grasped) or (t > 0 and not any_grasped[t - 1]):
                 stage[t] = 1
             else:
                 stage[t] = 2
             ever_grasped = True
+            frames_since_release = 0
         elif any_contact[t]:
             stage[t] = 1
+            frames_since_release = 0
         elif ever_grasped:
-            # After releasing an object: place if near end or just released, approach if moving to next object
-            stage[t] = 3
+            frames_since_release += 1
+            if t > last_g or frames_since_release <= 5:
+                stage[t] = 3
+            else:
+                stage[t] = 0
         else:
             stage[t] = 0
     return stage
@@ -336,8 +345,8 @@ def process_one_episode(
 
         robot_gids = {i for i in range(model.ngeom) if (model.geom_id2name(i) or "").startswith(("robot0_", "gripper0_"))}
         gripper_gids = {i for i in range(model.ngeom) if (model.geom_id2name(i) or "").startswith("gripper0_")}
-        left_finger_gids = {g for g in gripper_gids if "left" in (model.geom_id2name(g) or "").lower()}
-        right_finger_gids = {g for g in gripper_gids if "right" in (model.geom_id2name(g) or "").lower()}
+        left_finger_gids = {g for g in gripper_gids if any(k in (model.geom_id2name(g) or "").lower() for k in ("finger1", "left"))}
+        right_finger_gids = {g for g in gripper_gids if any(k in (model.geom_id2name(g) or "").lower() for k in ("finger2", "right"))}
         geom_to_body = np.asarray(model.geom_bodyid, dtype=np.int32)
         robot_gid_arr = np.asarray(sorted(robot_gids), dtype=np.int32)
 
@@ -354,6 +363,9 @@ def process_one_episode(
                 gid_to_obj_idxs.setdefault(g, []).append(m_idx)
 
         robot_mask_56 = np.zeros((T_len, 56, 56), dtype=np.uint8)
+        target_mask_56 = np.zeros((T_len, 56, 56), dtype=np.uint8)
+        receptacle_mask_56 = np.zeros((T_len, 56, 56), dtype=np.uint8)
+        moving_mask_56 = np.zeros((T_len, 56, 56), dtype=np.uint8)
         obj_masks_56 = np.zeros((T_len, M, 56, 56), dtype=np.uint8)
         masks_256_pb = np.zeros((T_len, 4, 8192), dtype=np.uint8)
         robot_bid_grid = np.full((T_len, 56, 56), -1, dtype=np.int16)
@@ -422,6 +434,9 @@ def process_one_episode(
                     m_rec |= m_obj
                 if obj_is_dyn[m_idx]:
                     m_mov |= m_obj
+            target_mask_56[t] = cv2.resize(m_tgt.astype(np.uint8) * 255, (56, 56), interpolation=cv2.INTER_AREA)
+            receptacle_mask_56[t] = cv2.resize(m_rec.astype(np.uint8) * 255, (56, 56), interpolation=cv2.INTER_AREA)
+            moving_mask_56[t] = cv2.resize(m_mov.astype(np.uint8) * 255, (56, 56), interpolation=cv2.INTER_AREA)
             masks_256_pb[t, 1] = np.packbits(m_tgt.reshape(-1))
             masks_256_pb[t, 2] = np.packbits(m_rec.reshape(-1))
             masks_256_pb[t, 3] = np.packbits(m_mov.reshape(-1))
@@ -487,19 +502,6 @@ def process_one_episode(
             if (not grasped[t, m_idx]) and grasped[t - 1, m_idx] and grasped[t + 1, m_idx]:
                 grasped[t, m_idx] = True
 
-    is_free_moving = obj_is_dyn[None, :] & (~gripper_contact) & (~grasped)
-    # Full 4-slot (16-step / 800ms) contact-free supervision mask for exo token extrapolation
-    free_moving_4slot = np.zeros_like(is_free_moving)
-    for t in range(T_len):
-        end_w = min(T_len, t + 17)
-        free_moving_4slot[t] = is_free_moving[t:end_w].all(axis=0)
-    stage_id = compute_stage_labels(gripper_contact, grasped, obj_roles)
-
-    # Derive role-union 56x56 masks directly from per-object instance masks
-    target_mask_56 = obj_masks_56[:, obj_roles == 1].max(axis=1) if np.any(obj_roles == 1) else np.zeros((T_len, 56, 56), dtype=np.uint8)
-    receptacle_mask_56 = obj_masks_56[:, obj_roles == 2].max(axis=1) if np.any(obj_roles == 2) else np.zeros((T_len, 56, 56), dtype=np.uint8)
-    moving_mask_56 = obj_masks_56[:, obj_is_dyn].max(axis=1) if np.any(obj_is_dyn) else np.zeros((T_len, 56, 56), dtype=np.uint8)
-
     diff = np.abs(eef_state_8d.astype(np.float64) - gt_states.astype(np.float64))
     pos_err_m = diff[:, :3].max(axis=1).astype(np.float32)
     state_err_max = diff.max(axis=1).astype(np.float32)
@@ -510,6 +512,13 @@ def process_one_episode(
     all_pos_max = float(pos_err_m.max())
     aligned_ok = (f0_pos_max < 0.005) and (all_pos_mean < 0.010) and (valid_until >= int(0.8 * T_len))
     strict_aligned_success = bool(aligned_ok and replay_success)
+
+    is_free_moving = obj_is_dyn[None, :] & (~gripper_contact) & (~grasped)
+    # Full 4-slot (16-step / 800ms) contact-free supervision mask strictly within aligned prefix
+    free_moving_4slot = np.zeros_like(is_free_moving)
+    for t in range(max(0, min(T_len, valid_until) - 16)):
+        free_moving_4slot[t] = is_free_moving[t : t + 17].all(axis=0)
+    stage_id = compute_stage_labels(gripper_contact, grasped, obj_roles)
 
     ego_flow_dt1, ego_valid_dt1 = compute_robot_ego_flow_56(robot_bid_grid, robot_pw_grid, body_xpos_seq, body_xmat_seq, k_mp4, w2c, dt=1, valid_until=valid_until)
     ego_flow_dt4, ego_valid_dt4 = compute_robot_ego_flow_56(robot_bid_grid, robot_pw_grid, body_xpos_seq, body_xmat_seq, k_mp4, w2c, dt=4, valid_until=valid_until)
@@ -674,6 +683,7 @@ def main() -> None:
             "f0_pos_max_m_p95": round(float(np.percentile([m["f0_pos_max_m"] for m in sm], 95)), 6),
             "all_pos_mean_m_median": round(float(np.median([m["all_pos_mean_m"] for m in sm])), 6),
             "usable_frame_ratio": round(float(sum(m["valid_until_frame"] for m in sm if m["aligned_ok"]) / max(1, sum(m["T"] for m in sm))), 4),
+            "usable_strict_frame_ratio": round(float(sum(m["valid_until_frame"] for m in sm if m["strict_aligned_success"]) / max(1, sum(m["T"] for m in sm))), 4),
         }
     summary = {
         "total_episodes": len(all_metas),
@@ -682,6 +692,7 @@ def main() -> None:
         "replay_success": sum(1 for m in all_metas if m["replay_success"]),
         "strict_aligned_success": sum(1 for m in all_metas if m["strict_aligned_success"]),
         "usable_frame_ratio": round(float(sum(m["valid_until_frame"] for m in all_metas if m["aligned_ok"]) / max(1, sum(m["T"] for m in all_metas))), 4),
+        "usable_strict_frame_ratio": round(float(sum(m["valid_until_frame"] for m in all_metas if m["strict_aligned_success"]) / max(1, sum(m["T"] for m in all_metas))), 4),
         "elapsed_sec": round(time.time() - t0, 1),
         "by_suite": by_suite,
     }
