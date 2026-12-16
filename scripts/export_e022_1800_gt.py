@@ -320,6 +320,8 @@ def process_one_episode(
 
     env = OffScreenRenderEnv(bddl_file_name=str(bddl), camera_heights=256, camera_widths=256, control_freq=20)
     try:
+        np.random.seed(0)
+        env.seed(0)
         env.reset()
         preview_states, preview_elapsed, preview_dt = [], 0.0, 1.0 / 20.0
         if use_prev:
@@ -491,11 +493,6 @@ def process_one_episode(
     finally:
         env.close()
 
-    # Exact 3D velocity from frame-to-frame position difference (valid for both physical & kinematic carriers)
-    if M > 0 and T_len > 1:
-        obj_vel_3d[:-1] = (obj_pos_3d[1:] - obj_pos_3d[:-1]) * 20.0
-        obj_vel_3d[-1] = obj_vel_3d[-2]
-
     # Fill single-frame contact flicker gaps (t-1 and t+1 both grasped)
     for m_idx in range(M):
         for t in range(1, T_len - 1):
@@ -512,6 +509,13 @@ def process_one_episode(
     all_pos_max = float(pos_err_m.max())
     aligned_ok = (f0_pos_max < 0.005) and (all_pos_mean < 0.010) and (valid_until >= int(0.8 * T_len))
     strict_aligned_success = bool(aligned_ok and replay_success)
+
+    # Causal backward 3D velocity [t-1, t] strictly within aligned prefix (1 <= t < valid_until)
+    obj_vel_valid = np.zeros((T_len,), dtype=bool)
+    v_end = min(T_len, valid_until)
+    if M > 0 and v_end > 1:
+        obj_vel_3d[1:v_end] = (obj_pos_3d[1:v_end] - obj_pos_3d[0 : v_end - 1]) * 20.0
+        obj_vel_valid[1:v_end] = True
 
     is_free_moving = obj_is_dyn[None, :] & (~gripper_contact) & (~grasped)
     # Full 4-slot (16-step / 800ms) contact-free supervision mask strictly within aligned prefix
@@ -539,6 +543,7 @@ def process_one_episode(
         obj_pos_3d=obj_pos_3d,
         obj_quat_wxyz=obj_quat_wxyz,
         obj_vel_3d=obj_vel_3d,
+        obj_vel_valid=obj_vel_valid,
         obj_uv_mp4=obj_uv_mp4,
         obj_depth_m=obj_depth_m,
         obj_role=obj_roles,
@@ -559,13 +564,18 @@ def process_one_episode(
     )
     os.replace(tmp_npz, npz_out)
 
-    ego_dt1_mean_rob = float(np.abs(ego_flow_dt1).mean(axis=1)[ego_valid_dt1].mean()) if ego_valid_dt1.any() else 0.0
+    ego_dt1_valid_px = int(ego_valid_dt1.sum())
+    ego_dt4_valid_px = int(ego_valid_dt4.sum())
+    ego_dt1_mean_rob = float(np.abs(ego_flow_dt1).mean(axis=1)[ego_valid_dt1].mean()) if ego_dt1_valid_px > 0 else None
+    tgt_vis_frames = int((target_mask_56 > 0).any(axis=(1, 2)).sum())
+    rec_vis_frames = int((receptacle_mask_56 > 0).any(axis=(1, 2)).sum())
     meta = {
         "suite": suite,
         "episode_index": int(rec["episode_index"]),
         "item_id": item_id,
         "task_id": task_id,
         "route": route,
+        "env_seed": 0,
         "T": T_len,
         "obj_names": [o["name"] for o in tracked],
         "obj_roles": [int(o["role"]) for o in tracked],
@@ -579,7 +589,11 @@ def process_one_episode(
         "aligned_ok": aligned_ok,
         "strict_aligned_success": strict_aligned_success,
         "stage_counts": [int((stage_id == k).sum()) for k in range(4)],
-        "ego_flow_dt1_abs_mean_robot_px": round(ego_dt1_mean_rob, 4),
+        "ego_valid_dt1_pixels": ego_dt1_valid_px,
+        "ego_valid_dt4_pixels": ego_dt4_valid_px,
+        "ego_flow_dt1_abs_mean_robot_px": round(ego_dt1_mean_rob, 4) if ego_dt1_mean_rob is not None else None,
+        "target_roi_visible_frames": tgt_vis_frames,
+        "receptacle_roi_visible_frames": rec_vis_frames,
     }
     tmp_json = json_out.with_suffix(".tmp.json")
     tmp_json.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
@@ -684,6 +698,10 @@ def main() -> None:
             "all_pos_mean_m_median": round(float(np.median([m["all_pos_mean_m"] for m in sm])), 6),
             "usable_frame_ratio": round(float(sum(m["valid_until_frame"] for m in sm if m["aligned_ok"]) / max(1, sum(m["T"] for m in sm))), 4),
             "usable_strict_frame_ratio": round(float(sum(m["valid_until_frame"] for m in sm if m["strict_aligned_success"]) / max(1, sum(m["T"] for m in sm))), 4),
+            "ego_dt1_valid_ep_count": sum(1 for m in sm if m["ego_valid_dt1_pixels"] > 0),
+            "ego_dt4_valid_ep_count": sum(1 for m in sm if m["ego_valid_dt4_pixels"] > 0),
+            "target_roi_visible_ep_count": sum(1 for m in sm if m["target_roi_visible_frames"] > 0),
+            "receptacle_roi_visible_ep_count": sum(1 for m in sm if m["receptacle_roi_visible_frames"] > 0),
         }
     summary = {
         "total_episodes": len(all_metas),
