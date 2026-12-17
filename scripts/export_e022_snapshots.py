@@ -9,6 +9,7 @@ from pathlib import Path
 import pickle
 import random
 import shutil
+import traceback
 import xml.etree.ElementTree as ET
 from time import perf_counter
 
@@ -157,8 +158,10 @@ def save_model(sim, root, rec):
         if not path.exists():
             binary = np.empty(mujoco.mj_sizeModel(current), dtype=np.uint8)
             mujoco.mj_saveModel(current, None, binary)
-            with gzip.open(path, "wb", compresslevel=3) as handle:
+            temporary = path.with_suffix(".part")
+            with gzip.open(temporary, "wb", compresslevel=3) as handle:
                 handle.write(binary.tobytes())
+            os.replace(temporary, path)
             return str(path.relative_to(root)), {}
         with gzip.open(path, "rb") as handle:
             native = mujoco.MjModel.from_binary_path("snapshot.mjb", {"snapshot.mjb": handle.read()})
@@ -313,7 +316,23 @@ def main():
     records = json.loads((root / "e022_1800_index.json").read_text())
     if args.limit:
         records = records[:args.limit]
-    original.process_one_episode = export_episode
+    def guarded_export(*inputs):
+        try:
+            return export_episode(*inputs)
+        except Exception as error:
+            if args.limit:
+                raise
+            rec = inputs[0]
+            failure = {"item_id": rec["item_id"], "suite": rec["suite"], "passed": False,
+                       "error": repr(error), "traceback": traceback.format_exc(),
+                       "aligned_ok": False, "f0_pos_max_m": 0.0, "all_pos_mean_m": 0.0,
+                       "replay_success": False}
+            with (output / "failures.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(failure) + "\n")
+            print(json.dumps(failure), flush=True)
+            return failure
+
+    original.process_one_episode = guarded_export
     data = root.parent / "E006-asymmetric-dual-loop/data/fastwam_gripperfixed"
     result = original.worker_entry((0, records, root / "e022_1800_inputs.npz", data / "static_init_states_69.npz",
                                     data, output, False))
