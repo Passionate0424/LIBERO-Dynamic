@@ -50,6 +50,18 @@ def integration(sim):
     return result
 
 
+def contact_records(sim):
+    records = []
+    for index, contact in enumerate(sim.data.contact[:sim.data.ncon]):
+        force = np.empty(6, dtype=np.float64)
+        mujoco.mj_contactForce(sim.model._model, sim.data._data, index, force)
+        records.append({"geom1": int(contact.geom1), "geom2": int(contact.geom2),
+                        "dist": float(contact.dist), "pos": contact.pos.copy(), "frame": contact.frame.copy(),
+                        "friction": contact.friction.copy(), "dim": int(contact.dim),
+                        "efc_address": int(contact.efc_address), "force_contact_frame": force})
+    return records
+
+
 def capture(env, states, elapsed):
     robot = env.env.robots[0]
     attrs = {key: copy.deepcopy(getattr(env, key)) for key in _DYNAMIC_ATTR_SNAPSHOT_KEYS if hasattr(env, key)}
@@ -57,9 +69,7 @@ def capture(env, states, elapsed):
             "render_cache": {key: np.asarray(getattr(env.sim.data._data, key)).copy() for key in RENDER_FIELDS},
             "qpos": np.asarray(env.sim.data.qpos).copy(),
             "body_xpos": np.asarray(env.sim.data.body_xpos).copy(),
-            "contacts": [{"geom1": int(c.geom1), "geom2": int(c.geom2), "dist": float(c.dist),
-                          "pos": c.pos.copy(), "frame": c.frame.copy(), "friction": c.friction.copy(),
-                          "efc_address": int(c.efc_address)} for c in env.sim.data.contact[:env.sim.data.ncon]],
+            "contacts": contact_records(env.sim),
             "efc_force": np.asarray(env.sim.data.efc_force).copy(),
             "model": {key: np.asarray(getattr(env.sim.model, key)).copy() for key in MODEL_FIELDS},
             "preview_states": copy.deepcopy(states), "preview_elapsed": elapsed,
