@@ -2,6 +2,7 @@
 
 import argparse
 import copy
+import fcntl
 import gzip
 import json
 import os
@@ -135,7 +136,7 @@ def render_checks(sim):
             "seg": sim.render(256, 256, camera_name="agentview", segmentation=True)}
 
 
-def bundle_assets(xml, output):
+def _bundle_assets(xml, output):
     tree = ET.fromstring(xml)
     compiler = tree.find("compiler")
     for node in tree.iter():
@@ -149,13 +150,21 @@ def bundle_assets(xml, output):
         source = source.resolve(strict=True)
         destination = output / "assets" / source.relative_to(source.anchor)
         destination.parent.mkdir(parents=True, exist_ok=True)
-        if not destination.exists():
-            shutil.copy2(source, destination)
+        if not destination.exists() or destination.stat().st_size != source.stat().st_size:
+            temporary = destination.with_name(destination.name + ".part")
+            shutil.copy2(source, temporary)
+            os.replace(temporary, destination)
         node.set("file", str(destination))
     return ET.tostring(tree, encoding="unicode")
 
 
-def save_model(sim, root, rec):
+def bundle_assets(xml, output):
+    with (output / "shared_assets.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _bundle_assets(xml, output)
+
+
+def _save_model(sim, root, rec):
     directory = root / "models"
     directory.mkdir(exist_ok=True)
     current = sim.model._model
@@ -182,6 +191,12 @@ def save_model(sim, root, rec):
                      if not np.array_equal(value, getattr(native, name))}
             return str(path.relative_to(root)), delta
         variant += 1
+
+
+def save_model(sim, root, rec):
+    with (root / "shared_models.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _save_model(sim, root, rec)
 
 
 def load_model(payload, root):
@@ -319,13 +334,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--output-name", default="snapshots")
+    parser.add_argument("--worker-index", type=int, default=0)
+    parser.add_argument("--worker-count", type=int, default=1)
     args = parser.parse_args()
+    if not 0 <= args.worker_index < args.worker_count:
+        parser.error("worker-index 必须位于 worker-count 范围内")
     root = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E022-physical-gt-dataset"
     output = root / args.output_name
     output.mkdir(exist_ok=True)
     records = json.loads((root / "e022_1800_index.json").read_text())
     if args.limit:
         records = records[:args.limit]
+    records = records[args.worker_index::args.worker_count]
     def guarded_export(*inputs):
         try:
             return export_episode(*inputs)
@@ -337,16 +357,17 @@ def main():
                        "error": repr(error), "traceback": traceback.format_exc(),
                        "aligned_ok": False, "f0_pos_max_m": 0.0, "all_pos_mean_m": 0.0,
                        "replay_success": False}
-            with (output / "failures.jsonl").open("a", encoding="utf-8") as handle:
+            with (output / f"failures_worker{args.worker_index:02d}.jsonl").open("a", encoding="utf-8") as handle:
                 handle.write(json.dumps(failure) + "\n")
             print(json.dumps(failure), flush=True)
             return failure
 
     original.process_one_episode = guarded_export
     data = root.parent / "E006-asymmetric-dual-loop/data/fastwam_gripperfixed"
-    result = original.worker_entry((0, records, root / "e022_1800_inputs.npz", data / "static_init_states_69.npz",
+    result = original.worker_entry((args.worker_index, records, root / "e022_1800_inputs.npz", data / "static_init_states_69.npz",
                                     data, output, False))
-    (output / "summary.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+    summary = "summary.json" if args.worker_count == 1 else f"summary_worker{args.worker_index:02d}.json"
+    (output / summary).write_text(json.dumps(result, indent=2), encoding="utf-8")
 
 
 if __name__ == "__main__":
