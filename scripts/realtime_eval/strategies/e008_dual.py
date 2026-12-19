@@ -1,10 +1,26 @@
+import json
+import os
 from collections import deque
-from time import perf_counter
+from pathlib import Path
+from time import perf_counter, time
 
 import numpy as np
 
 from ..control import ActionChunkPacket, PolicyController
 from .e006 import E006Controller
+
+
+def _write_first_infer_marker(payload: dict) -> None:
+    raw = os.environ.get("E019_PREF_FIRST_INFER_MARKER", "")
+    if not raw:
+        return
+    marker_path = Path(raw)
+    if marker_path.exists():
+        return
+    marker_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = marker_path.with_name(f".{marker_path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp_path, marker_path)
 
 
 class E008DualController(PolicyController):
@@ -74,6 +90,22 @@ class E008DualController(PolicyController):
             "closed_streak": self.closed_streak,
         })
         elapsed = perf_counter() - started
+
+        if os.environ.get("E019_PREF_FIRST_INFER_MARKER"):
+            fast_action = response.get("fast_action")
+            if response.get("fast_ms") is not None and fast_action is not None:
+                fast_arr = np.asarray(fast_action, dtype=np.float32)
+                if fast_arr.size and bool(np.isfinite(fast_arr).all()):
+                    _write_first_infer_marker({
+                        "step": int(step),
+                        "fast_ms": float(response["fast_ms"]),
+                        "fast_action_shape": list(fast_arr.shape),
+                        "fast_action_max_abs": float(np.max(np.abs(fast_arr))),
+                        "disable_pose_gate": bool(response.get("disable_pose_gate", False)),
+                        "g_pose": float(response.get("g_pose", 0.0)),
+                        "response_keys": sorted(str(k) for k in response.keys()),
+                        "wall_time_unix": float(time()),
+                    })
 
         if response["fast_ms"] is not None:
             self.fast_ms.append(float(response["fast_ms"]))

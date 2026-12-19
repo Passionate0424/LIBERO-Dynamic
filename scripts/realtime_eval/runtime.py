@@ -922,6 +922,34 @@ class RealtimeEpisode:
                 )
             if args.seed is not None:
                 env.seed(int(args.seed) + self.worker_slot)
+            evidence_root = os.environ.get("E019_PREF_PROTOCOL_EVIDENCE_DIR", "")
+            if evidence_root:
+                evidence_dir = Path(evidence_root)
+                evidence_dir.mkdir(parents=True, exist_ok=True)
+                evidence = {
+                    "item_id": str(item["item_id"]),
+                    "suite": str(item.get("suite")),
+                    "task_id": item.get("task_id"),
+                    "level": str(item.get("level")),
+                    "traj_index": item.get("traj_index"),
+                    "worker_slot": int(self.worker_slot),
+                    "args_seed": None if args.seed is None else int(args.seed),
+                    "env_seed": None if args.seed is None else int(args.seed) + int(self.worker_slot),
+                    "control_mode": str(args.control_mode),
+                    "latency_source": str(args.latency_source),
+                    "calibrated_latency_seconds": args.calibrated_latency_seconds,
+                    "replan_steps": int(args.replan_steps),
+                    "camera_size": int(args.camera_size),
+                    "max_steps": int(args.max_steps),
+                    "stop_on_success": bool(args.stop_on_success),
+                    "empty_action": str(args.empty_action),
+                    "runtime_version": "realtime_v2",
+                    "wall_time_unix": float(time.time()),
+                }
+                evidence_path = evidence_dir / f"{item['item_id']}__w{int(self.worker_slot)}.json"
+                tmp_path = evidence_path.with_name(f".{evidence_path.name}.{os.getpid()}.tmp")
+                tmp_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                os.replace(tmp_path, evidence_path)
             obs, preview_settle, warmup_done, pre_policy_done, fixture_passengers = self._setup_world(
                 env,
                 init_states[int(args.init_state_id)],
