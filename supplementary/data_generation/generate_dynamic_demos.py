@@ -4766,13 +4766,37 @@ def main() -> int:
                 **attempt_summary(row),
             }
             fallback_attempts = [primary_attempt]
+            skipped_static_override_errors: list[dict[str, Any]] = []
+            static_override_re = re.compile(
+                r"^Static demo override (?P<demo_key>demo_\d+) did not replay successfully for (?P<suite>[A-Za-z0-9_]+) task (?P<task_id>\d+)$"
+            )
             for label, updates in fallback_retry_specs(item, args):
                 print(f"  previous attempt failed; retrying {label}", flush=True)
                 fallback_args = argparse.Namespace(**vars(args))
                 for key, value in updates.items():
                     setattr(fallback_args, key, value)
                 fallback_args.attempt_label = label
-                row = run_dynamic_item(item, fallback_args)
+                try:
+                    cand_row = run_dynamic_item(item, fallback_args)
+                except RuntimeError as exc:
+                    match = static_override_re.match(str(exc))
+                    if match is None:
+                        raise
+                    # 仅记录已知单模板静态重放失败并继续官方剩余策略，其他异常原样抛出
+                    err_rec = {
+                        "attempt_label": label,
+                        "status": "static_replay_failed",
+                        "raw_success": False,
+                        "strict_physical_success": False,
+                        "strict_failure_reasons": [f"static_replay_failed:{match.group('demo_key')}"],
+                        "static_demo_key_override": match.group("demo_key"),
+                        "error": str(exc),
+                    }
+                    print(f"  recorded known static replay failure on {label}: {exc}", flush=True)
+                    fallback_attempts.append(err_rec)
+                    skipped_static_override_errors.append(err_rec)
+                    continue
+                row = cand_row
                 strict, reasons = strict_success(row)
                 row["strict_physical_success"] = bool(strict)
                 row["strict_failure_reasons"] = reasons
@@ -4780,6 +4804,8 @@ def main() -> int:
                 if strict:
                     break
                 fallback_attempts.append(attempt_summary(row))
+            row["fallback_attempts"] = list(fallback_attempts)
+            row["skipped_static_override_errors"] = list(skipped_static_override_errors)
         rows_by_id[row["item_id"]] = row
         rewrite_manifest(args.output_dir, list(rows_by_id.values()))
         print(
