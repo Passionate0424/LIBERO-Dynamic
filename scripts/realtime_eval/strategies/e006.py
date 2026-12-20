@@ -25,6 +25,7 @@ class E006Controller(PolicyController):
     def reset(self):
         self.policy.client.infer({"reset": True})
         self.frames = []
+        self.states = []
         self.pending = deque()
         self.locked = {}
         self.future = defaultdict(list)
@@ -69,13 +70,18 @@ class E006Controller(PolicyController):
         committed = self._lock_prefix(step, actions)
         if self.startup_prefix_len is None:
             self.startup_prefix_len = len(committed)
+        first_frame = step + 1 - len(self.frames)
+        expected_offsets = [f - first_frame for f in range(first_frame, step + 1) if f % 4 == 0]
+        slot_states = np.stack([self.states[off] for off in expected_offsets])
         response = self.policy.client.infer({
-            "prompt": self.language, "first_frame": step + 1 - len(self.frames),
+            "prompt": self.language, "first_frame": first_frame,
             "main": np.stack(main), "wrist": np.stack(wrist), "state": state,
+            "slot_states": slot_states,
             "committed": committed,
         })
         elapsed = perf_counter() - started
         self.frames.clear()
+        self.states.clear()
         action = response["actions"]
         if action.shape != (16, actions.action_dim) or not np.isfinite(action).all():
             raise RuntimeError("慢环服务未返回完整的 16 步有限动作。")
@@ -97,6 +103,7 @@ class E006Controller(PolicyController):
         self.frames.append(tuple(np.ascontiguousarray(packet.obs[key][::-1, ::-1]) for key in
                                  ("agentview_image", "robot0_eye_in_hand_image")))
         state = self._state(packet.obs)
+        self.states.append(state)
         ready = []
         while self.pending and self.pending[0].available_step_idx == step:
             chunk = self.pending.popleft()
