@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -26,6 +27,77 @@ import h5py
 
 DEFAULT_RUN_ROOT = Path.home() / "project/VLA/LIBERO-Dynamic/runs/E023-forward-dynamic-collection"
 DEFAULT_REPO_ROOT = Path(__file__).resolve().parents[2]
+STATIC_OVERRIDE_RE = re.compile(
+    r"^Static demo override (?P<demo_key>demo_\d+) did not replay successfully for (?P<suite>[A-Za-z0-9_]+) task (?P<task_id>\d+)$"
+)
+
+
+def _is_exact_static_override_entry(entry: dict[str, Any]) -> bool:
+    return entry.get("status") == "static_replay_failed" and bool(
+        STATIC_OVERRIDE_RE.match(str(entry.get("error") or ""))
+    )
+
+
+def classify_manifest_record(m: dict[str, Any]) -> dict[str, Any]:
+    """区分物理成功、物理失败、既定精确单模板静态失败与意外异常。
+
+    保留所有尝试与真实来源；任何非精确静态重放失败的 status=error / 非空 error /
+    非空 error_traceback / 未知非 ok 状态均归类为 unexpected_errors。
+    """
+    unexpected: list[dict[str, Any]] = []
+    exact_static_skips: list[dict[str, Any]] = []
+
+    def _inspect(entry: dict[str, Any], where: str, check_tb: bool = False) -> None:
+        st = entry.get("status")
+        err = entry.get("error")
+        tb = entry.get("error_traceback") if check_tb else None
+        if _is_exact_static_override_entry(entry):
+            exact_static_skips.append(
+                {
+                    "where": where,
+                    "attempt_label": entry.get("attempt_label"),
+                    "status": st,
+                    "error": err,
+                }
+            )
+            return
+        if (st not in (None, "ok")) or (err not in (None, "", False)) or (tb not in (None, "")):
+            unexpected.append(
+                {
+                    "where": where,
+                    "attempt_label": entry.get("attempt_label"),
+                    "status": st,
+                    "error": err,
+                    "error_traceback_tail": str(tb).splitlines()[-6:] if tb else [],
+                }
+            )
+
+    _inspect(m, "top_level", check_tb=True)
+    for idx, att in enumerate(m.get("fallback_attempts") or []):
+        _inspect(att, f"fallback_attempts[{idx}]", check_tb=True)
+    for idx, sk in enumerate(m.get("skipped_static_override_errors") or []):
+        if not _is_exact_static_override_entry(sk):
+            unexpected.append(
+                {
+                    "where": f"skipped_static_override_errors[{idx}]",
+                    "attempt_label": sk.get("attempt_label"),
+                    "status": sk.get("status"),
+                    "error": sk.get("error"),
+                    "error_traceback_tail": [],
+                }
+            )
+
+    if unexpected:
+        outcome_class = "unexpected_error"
+    elif bool(m.get("strict_physical_success")):
+        outcome_class = "strict_success"
+    else:
+        outcome_class = "strict_physical_fail"
+    return {
+        "outcome_class": outcome_class,
+        "unexpected_errors": unexpected,
+        "verified_static_skips": exact_static_skips,
+    }
 
 
 def _read_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -219,6 +291,8 @@ def main() -> int:
         env.pop("CUDA_VISIBLE_DEVICES")
 
     all_records: list[dict[str, Any]] = []
+    batch_blocked = False
+    block_reason: str | None = None
     for idx, row in enumerate(shard_rows, start=1):
         iid = str(row["item_id"])
         item_dir = ep_root / iid
@@ -226,7 +300,11 @@ def main() -> int:
         if done_flag.exists() and not args.no_resume:
             rec = json.loads(done_flag.read_text(encoding="utf-8"))
             all_records.append(rec)
-            print(f"[s{args.shard_index}] [{idx}/{len(shard_rows)}] skip_existing {iid} strict={rec.get('strict_physical_success')}", flush=True)
+            print(f"[s{args.shard_index}] [{idx}/{len(shard_rows)}] skip_existing {iid} class={rec.get('outcome_class')} strict={rec.get('strict_physical_success')}", flush=True)
+            if rec.get("outcome_class") in ("unexpected_error", "process_error") or rec.get("val_sg_leak"):
+                batch_blocked = True
+                block_reason = f"existing_blocked_record:{iid}:{rec.get('outcome_class') or 'val_sg_leak'}"
+                break
             continue
 
         item_dir.mkdir(parents=True, exist_ok=True)
@@ -293,53 +371,74 @@ def main() -> int:
         if proc.returncode in (0, 2) and manifest_path.exists():
             mlines = [json.loads(l) for l in manifest_path.read_text(encoding="utf-8").splitlines() if l.strip()]
             if len(mlines) != 1:
-                raise RuntimeError(f"{item_dir} manifest.jsonl 行数异常：{len(mlines)}")
-            m = mlines[0]
-            actual_sg, demo_name, demo_key = _actual_source_group(m)
-            if actual_sg in val_sgs:
-                rec["val_sg_leak"] = True
-                rec["actual_source_group"] = actual_sg
-                done_flag.write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-                _append_jsonl(results_path, rec)
-                raise RuntimeError(f"发现验证来源泄漏！{iid} actual_source_group={actual_sg}")
-            ctrl = m.get("controller") or {}
-            ap = ctrl.get("phase_prime") or {}
-            fb_attempts = m.get("fallback_attempts") or []
-            skipped_static = m.get("skipped_static_override_errors") or []
-            rec.update(
-                {
-                    "status": m.get("status"),
-                    "raw_success": bool(m.get("raw_success")),
-                    "strict_physical_success": bool(m.get("strict_physical_success")),
-                    "strict_failure_reasons": list(m.get("strict_failure_reasons") or []),
-                    "attempt_label": m.get("attempt_label") or ctrl.get("attempt_label"),
-                    "fallback_attempt_count": len(fb_attempts),
-                    "fallback_attempt_labels": [a.get("attempt_label") for a in fb_attempts],
-                    "skipped_static_override_count": len(skipped_static),
-                    "skipped_static_override_labels": [s.get("attempt_label") for s in skipped_static],
-                    "actual_route": ctrl.get("dynamic_eval_route"),
-                    "actual_source_group": actual_sg,
-                    "actual_demo_hdf5": demo_name,
-                    "actual_demo_key": demo_key,
-                    "steps": int(m.get("steps") or 0),
-                    "actual_phase_seconds": ap.get("seconds"),
-                    "actual_phase_steps": ap.get("steps"),
-                    "hdf5_verified": False,
-                }
-            )
-            if rec["strict_physical_success"]:
-                h5_path = item_dir / "final_600.hdf5"
-                with h5py.File(h5_path, "r") as hf:
-                    grp = hf["data"][m["packed_hdf5_demo_key"]]
-                    assert all(
-                        len(grp[k]) == rec["steps"]
-                        for k in ("actions", "states", "obs/agentview_rgb", "obs/eye_in_hand_rgb")
-                    )
-                rec["hdf5_verified"] = True
+                rec["outcome_class"] = "process_error"
+                rec["error"] = f"manifest_line_count_{len(mlines)}"
+                batch_blocked = True
+                block_reason = f"{iid}:{rec['error']}"
+            else:
+                m = mlines[0]
+                actual_sg, demo_name, demo_key = _actual_source_group(m)
+                ctrl = m.get("controller") or {}
+                ap = ctrl.get("phase_prime") or {}
+                fb_attempts = m.get("fallback_attempts") or []
+                skipped_static = m.get("skipped_static_override_errors") or []
+                cls_info = classify_manifest_record(m)
+                rec.update(
+                    {
+                        "outcome_class": cls_info["outcome_class"],
+                        "unexpected_error_count": len(cls_info["unexpected_errors"]),
+                        "unexpected_errors": cls_info["unexpected_errors"],
+                        "status": m.get("status"),
+                        "top_level_error": m.get("error"),
+                        "top_level_error_traceback_tail": (
+                            str(m.get("error_traceback")).splitlines()[-6:] if m.get("error_traceback") else []
+                        ),
+                        "raw_success": bool(m.get("raw_success")),
+                        "strict_physical_success": bool(m.get("strict_physical_success")),
+                        "strict_failure_reasons": list(m.get("strict_failure_reasons") or []),
+                        "attempt_label": m.get("attempt_label") or ctrl.get("attempt_label"),
+                        "fallback_attempt_count": len(fb_attempts),
+                        "fallback_attempt_labels": [a.get("attempt_label") for a in fb_attempts],
+                        "fallback_attempt_statuses": [a.get("status") for a in fb_attempts],
+                        "fallback_attempts": fb_attempts,
+                        "skipped_static_override_count": len(skipped_static),
+                        "skipped_static_override_labels": [s.get("attempt_label") for s in skipped_static],
+                        "skipped_static_override_errors": skipped_static,
+                        "actual_route": ctrl.get("dynamic_eval_route"),
+                        "actual_source_group": actual_sg,
+                        "actual_demo_hdf5": demo_name,
+                        "actual_demo_key": demo_key,
+                        "steps": int(m.get("steps") or 0),
+                        "actual_phase_seconds": ap.get("seconds"),
+                        "actual_phase_steps": ap.get("steps"),
+                        "hdf5_verified": False,
+                    }
+                )
+                if actual_sg in val_sgs:
+                    rec["val_sg_leak"] = True
+                    rec["outcome_class"] = "unexpected_error"
+                    batch_blocked = True
+                    block_reason = f"val_sg_leak:{iid}:{actual_sg}"
+                elif rec["outcome_class"] == "unexpected_error":
+                    rec["error"] = f"unexpected_manifest_error:{len(cls_info['unexpected_errors'])}"
+                    batch_blocked = True
+                    block_reason = f"unexpected_error:{iid}:{cls_info['unexpected_errors'][0].get('error')}"
+                elif rec["strict_physical_success"]:
+                    h5_path = item_dir / "final_600.hdf5"
+                    with h5py.File(h5_path, "r") as hf:
+                        grp = hf["data"][m["packed_hdf5_demo_key"]]
+                        assert all(
+                            len(grp[k]) == rec["steps"]
+                            for k in ("actions", "states", "obs/agentview_rgb", "obs/eye_in_hand_rgb")
+                        )
+                    rec["hdf5_verified"] = True
         else:
-            rec["error"] = f"nonzero_exit_{proc.returncode}"
+            rec["outcome_class"] = "process_error"
+            rec["error"] = f"nonzero_exit_{proc.returncode}" if proc.returncode not in (0, 2) else "missing_manifest"
             log_tail = (item_dir / "collection.log").read_text(encoding="utf-8", errors="replace").splitlines()[-10:]
             rec["log_tail"] = log_tail
+            batch_blocked = True
+            block_reason = f"{iid}:{rec['error']}"
 
         tmp = done_flag.with_suffix(".part")
         tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -347,12 +446,15 @@ def main() -> int:
         _append_jsonl(results_path, rec)
         all_records.append(rec)
         print(
-            f"[s{args.shard_index}]   done {iid}: rc={rec['returncode']} strict={rec['strict_physical_success']} "
-            f"att={rec.get('attempt_label')} fb={rec.get('fallback_attempt_count')} "
-            f"skip_static={rec.get('skipped_static_override_count')} sg={rec.get('actual_demo_key')} "
-            f"t={rec['elapsed_s']}s gpu_d={rec['gpu_delta_mib']} MiB",
+            f"[s{args.shard_index}]   done {iid}: rc={rec['returncode']} class={rec.get('outcome_class')} "
+            f"strict={rec['strict_physical_success']} att={rec.get('attempt_label')} fb={rec.get('fallback_attempt_count')} "
+            f"skip_static={rec.get('skipped_static_override_count')} unexp={rec.get('unexpected_error_count', 0)} "
+            f"sg={rec.get('actual_demo_key')} t={rec['elapsed_s']}s gpu_d={rec['gpu_delta_mib']} MiB",
             flush=True,
         )
+        if batch_blocked:
+            print(f"[s{args.shard_index}]   BATCH BLOCKED: {block_reason}", flush=True)
+            break
 
     summary = {
         "repo_commit": commit_sha,
@@ -362,17 +464,33 @@ def main() -> int:
         "shard_index": args.shard_index,
         "num_shards": args.num_shards,
         "input_checks": checks,
+        "batch_blocked": batch_blocked,
+        "block_reason": block_reason,
         "total_items": len(all_records),
-        "strict_success_count": sum(1 for r in all_records if r.get("strict_physical_success")),
-        "strict_fail_count": sum(1 for r in all_records if not r.get("strict_physical_success") and "error" not in r),
-        "error_count": sum(1 for r in all_records if "error" in r),
+        "strict_success_count": sum(1 for r in all_records if r.get("outcome_class") == "strict_success"),
+        "strict_fail_count": sum(1 for r in all_records if r.get("outcome_class") == "strict_physical_fail"),
+        "unexpected_error_count": sum(1 for r in all_records if r.get("outcome_class") == "unexpected_error"),
+        "process_error_count": sum(1 for r in all_records if r.get("outcome_class") == "process_error"),
+        "error_count": sum(1 for r in all_records if r.get("outcome_class") in ("unexpected_error", "process_error")),
         "val_sg_leak_count": sum(1 for r in all_records if r.get("val_sg_leak")),
         "skipped_static_override_episodes": sum(1 for r in all_records if (r.get("skipped_static_override_count") or 0) > 0),
+        "unexpected_errors_detail": [
+            {
+                "item_id": r["item_id"],
+                "outcome_class": r.get("outcome_class"),
+                "error": r.get("error"),
+                "unexpected_errors": r.get("unexpected_errors"),
+                "actual_source_group": r.get("actual_source_group"),
+            }
+            for r in all_records
+            if r.get("outcome_class") in ("unexpected_error", "process_error") or r.get("val_sg_leak")
+        ],
         "by_task_strict_success": {
             tp: {
                 "done": sum(1 for r in all_records if r["task_prefix"] == tp),
-                "strict_ok": sum(1 for r in all_records if r["task_prefix"] == tp and r.get("strict_physical_success")),
-                "error": sum(1 for r in all_records if r["task_prefix"] == tp and "error" in r),
+                "strict_ok": sum(1 for r in all_records if r["task_prefix"] == tp and r.get("outcome_class") == "strict_success"),
+                "strict_fail": sum(1 for r in all_records if r["task_prefix"] == tp and r.get("outcome_class") == "strict_physical_fail"),
+                "error": sum(1 for r in all_records if r["task_prefix"] == tp and r.get("outcome_class") in ("unexpected_error", "process_error")),
             }
             for tp in sorted({r["task_prefix"] for r in all_records})
         },
@@ -384,7 +502,7 @@ def main() -> int:
     }
     summary_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
-    return 0
+    return 1 if batch_blocked else 0
 
 
 if __name__ == "__main__":
