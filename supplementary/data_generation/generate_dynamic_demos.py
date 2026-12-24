@@ -3948,12 +3948,13 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
                             continue
                         posthoc_success_state_index = int(state_idx)
                         raw_success = True
-                        action_records = action_records[:state_idx]
-                        state_records = state_records[:state_idx]
-                        reward_records = reward_records[:state_idx]
-                        done_records = done_records[:state_idx]
+                        end = state_idx + 1
+                        action_records = action_records[:end]
+                        state_records = state_records[:end]
+                        reward_records = reward_records[:end]
+                        done_records = done_records[:end]
                         for record_key in list(obs_records.keys()):
-                            obs_records[record_key] = obs_records[record_key][:state_idx]
+                            obs_records[record_key] = obs_records[record_key][:end]
                         if done_records:
                             done_records[-1] = True
                         step_count = int(len(action_records))
