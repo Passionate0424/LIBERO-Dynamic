@@ -3341,9 +3341,20 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
                     )
                 else:
                     move_to(lambda: place_target(float(args.scripted_place_extra_z_m)), gripper=1.0, max_steps=args.scripted_move_steps, tol_m=args.scripted_place_tol_m, label=f"{name}:place_pose")
+                release_pose = None
+                if args.scripted_object_servo_place and args.scripted_moka_stove_object_servo_place and name in {"moka_pot_1", "moka_pot_2"}:
+                    release_pose = eef_pos_from_obs(obs).copy()
+                    object_goal = object_place_target(float(args.scripted_object_place_extra_z_m))
+                    object_pos = pose_pos(name)
+                    if object_goal is None or object_pos is None:
+                        raise ValueError(f"取不到 {name} 的释放位置")
+                    error = float(np.linalg.norm(object_goal - object_pos))
+                    print(f"moka_release object={name} step={step_count} position_error_m={error:.5f}", flush=True)
                 release_steps = 0 if bool(args.scripted_drop_above_receptacle) else int(args.scripted_release_steps)
                 for _ in range(release_steps):
-                    target = place_target(float(args.scripted_place_extra_z_m))
+                    target = release_pose
+                    if target is None:
+                        target = place_target(float(args.scripted_place_extra_z_m))
                     if target is None:
                         break
                     current = eef_pos_from_obs(obs)
