@@ -1283,7 +1283,7 @@ def needs_scripted_static_prefix(language: str) -> bool:
 
 def needs_scripted_static_suffix(language: str) -> bool:
     text = str(language).lower()
-    return "close" in text and ("drawer" in text or "cabinet" in text)
+    return "close" in text and any(fixture in text for fixture in ("drawer", "cabinet", "microwave"))
 
 
 def servo_action(
@@ -3148,7 +3148,36 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
                         ori_action=scripted_ori_action(),
                     )[: env_action_dim(env)]
                     step_once(action, env_step=step_count)
-                if bool(args.scripted_contact_retry) and not target_contacted(name):
+                verify_moka_lift = bool(args.scripted_contact_retry) and name in {"moka_pot_1", "moka_pot_2"}
+
+                def grasp_confirmed():
+                    if not verify_moka_lift:
+                        return target_contacted(name)
+                    obj_start = pose_pos(name)
+                    if obj_start is None:
+                        raise ValueError(f"取不到 {name} 的抓持验证位姿")
+                    hand_start = eef_pos_from_obs(obs).copy()
+                    target = hand_start + np.array([0.0, 0.0, 0.035])
+                    move_to(lambda: target, gripper=1.0, max_steps=16, tol_m=0.006,
+                            label=f"{name}:verify_grasp_lift")
+                    for _ in range(3):
+                        current = eef_pos_from_obs(obs)
+                        action = servo_action(current, target, gripper=1.0, gain=args.scripted_servo_gain,
+                                              max_delta_m=args.osc_pos_delta_m)[:env_action_dim(env)]
+                        step_once(action, env_step=step_count)
+                    obj_end = pose_pos(name)
+                    if obj_end is None:
+                        raise ValueError(f"取不到 {name} 的抬升后位姿")
+                    hand_delta = eef_pos_from_obs(obs) - hand_start
+                    obj_delta = obj_end - obj_start
+                    drift = float(np.linalg.norm(obj_delta - hand_delta))
+                    raised = float(obj_delta[2])
+                    confirmed = raised >= 0.020 and drift <= 0.016
+                    print(f"grasp_check object={name} step={step_count} rise_m={raised:.5f} relative_drift_m={drift:.5f} passed={confirmed}", flush=True)
+                    return confirmed
+
+                grasp_ok = grasp_confirmed() if args.scripted_contact_retry else True
+                if not grasp_ok:
                     retry_radius = float(args.scripted_contact_retry_offset_m)
                     retry_z = float(args.scripted_contact_retry_z_m)
                     retry_offsets = [
@@ -3164,7 +3193,7 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
                     ]
                     retry_offsets = retry_offsets[: max(1, int(args.scripted_contact_retry_attempts))]
                     for retry_idx, (offset_x, offset_y, offset_z) in enumerate(retry_offsets, start=1):
-                        if target_contacted(name):
+                        if grasp_ok or step_count >= int(args.max_steps):
                             break
                         retry_rel = rel_pick + np.asarray([offset_x, offset_y, offset_z], dtype=float)
 
@@ -3212,6 +3241,10 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
                                 ori_action=scripted_ori_action(),
                             )[: env_action_dim(env)]
                             step_once(action, env_step=step_count)
+                        grasp_ok = grasp_confirmed()
+                if verify_moka_lift and not grasp_ok:
+                    print(f"grasp_failed object={name} step={step_count}", flush=True)
+                    continue
                 lift_target = eef_pos_from_obs(obs) + np.asarray([0.0, 0.0, float(args.scripted_lift_z_m)], dtype=float)
                 move_to(lambda target=lift_target: target, gripper=1.0, max_steps=args.scripted_move_steps, tol_m=args.scripted_hover_tol_m, label=f"{name}:lift")
 
@@ -3634,9 +3667,17 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
                 )
 
             scripted_suffix_steps = 0
+            suffix_ready = True
+            if "microwave" in task_language.lower():
+                object_states = env.env.object_states_dict
+                mug = object_states["white_yellow_mug_1"]
+                heating_region = object_states["microwave_1_heating_region"]
+                suffix_ready = heating_region.check_contain(mug)
+                print(f"microwave_close cup_inside={suffix_ready} step={step_count}", flush=True)
             if (
                 bool(args.scripted_static_suffix)
                 and needs_scripted_static_suffix(task_language)
+                and suffix_ready
                 and scripted_release_source_steps
                 and not raw_success
             ):
