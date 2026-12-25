@@ -817,7 +817,7 @@ class RealtimeEpisode:
             fixed_seconds=self.args.calibrated_latency_seconds,
             first_seconds=self.args.calibrated_first_inference_seconds,
             samples=samples,
-            seed=int(self.args.latency_sample_seed) + self.worker_slot * 1_000_003 + item_seed,
+            seed=int(self.args.latency_sample_seed) + item_seed,
         )
 
     def _policy_server_index(self) -> int | None:
@@ -921,7 +921,7 @@ class RealtimeEpisode:
                     f"of {1.0 / physics_timestep_s:g} Hz"
                 )
             if args.seed is not None:
-                env.seed(int(args.seed) + self.worker_slot)
+                env.seed(int(args.seed))
             evidence_root = os.environ.get("E019_PREF_PROTOCOL_EVIDENCE_DIR", "")
             if evidence_root:
                 evidence_dir = Path(evidence_root)
@@ -934,7 +934,7 @@ class RealtimeEpisode:
                     "traj_index": item.get("traj_index"),
                     "worker_slot": int(self.worker_slot),
                     "args_seed": None if args.seed is None else int(args.seed),
-                    "env_seed": None if args.seed is None else int(args.seed) + int(self.worker_slot),
+                    "env_seed": None if args.seed is None else int(args.seed),
                     "control_mode": str(args.control_mode),
                     "latency_source": str(args.latency_source),
                     "calibrated_latency_seconds": args.calibrated_latency_seconds,

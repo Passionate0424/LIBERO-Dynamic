@@ -1,4 +1,5 @@
 import json
+import math
 import os
 from collections import deque
 from pathlib import Path
@@ -29,12 +30,22 @@ class E008DualController(PolicyController):
     name = "e008_dual"
 
     def __init__(self, policy, language, control_freq, latency_sampler):
-        if control_freq != 20 or latency_sampler.source != "fixed" or latency_sampler.fixed_seconds != 0.2:
-            raise ValueError("E008 双环需要 20 Hz 与 200 ms 固定注入延迟。")
+        if control_freq != 20:
+            raise ValueError("E008 双环需要 20 Hz 控制频率。")
+        if latency_sampler.source == "fixed":
+            if latency_sampler.fixed_seconds not in (0.0, 0.1, 0.2, 0.3):
+                raise ValueError(f"E008 双环固定延迟仅支持 (0.0, 0.1, 0.2, 0.3) s，收到：{latency_sampler.fixed_seconds}")
+            self.delay_steps = int(round(control_freq * latency_sampler.fixed_seconds))
+        elif latency_sampler.source == "measured_wallclock":
+            self.delay_steps = None
+        else:
+            raise ValueError(f"E008 双环不支持的延迟模式：{latency_sampler.source}")
         if policy.server_metadata.get("policy") != self.name:
             raise ValueError("评测服务没有声明 E008 双环。")
         self.policy = policy
         self.language = language
+        self.control_freq = int(control_freq)
+        self.latency_source = str(latency_sampler.source)
 
     def reset(self):
         self.policy.client.infer({"reset": True})
@@ -43,6 +54,8 @@ class E008DualController(PolicyController):
         self.slow_ms = []
         self.slow_requests = []
         self.fast_ms = []
+        self.wallclock_ms = []
+        self.delay_steps_hist = []
         self.checkpoints = []
         self.started = False
         self.steady_steps = 0
@@ -90,6 +103,7 @@ class E008DualController(PolicyController):
             "closed_streak": self.closed_streak,
         })
         elapsed = perf_counter() - started
+        self.wallclock_ms.append(float(elapsed * 1000.0))
 
         if os.environ.get("E019_PREF_FIRST_INFER_MARKER"):
             fast_action = response.get("fast_action")
@@ -133,22 +147,35 @@ class E008DualController(PolicyController):
             predicted = response["actions"]
             if not np.isfinite(prefix).all() or not np.isfinite(predicted).all():
                 raise RuntimeError(f"控制步 {step} 的慢环或快修动作包含非有限值。")
-            self.locked.extend(prefix)
+            d_eff = (
+                int(self.delay_steps)
+                if self.delay_steps is not None
+                else max(1, min(len(predicted) - 1, int(math.ceil(elapsed * self.control_freq))))
+            )
+            self.delay_steps_hist.append(d_eff)
+            if d_eff > 0 and len(prefix) > 0:
+                self.locked.extend(prefix[:d_eff])
             if actions.queue_len and response["fast_action"] is not None:
                 actions.replace_front_actions(response["fast_action"][None])
             self.slow_ms.append(float(response["slow_ms"]))
             self.slow_requests.append(step)
-            self.pending = ActionChunkPacket(
+            chunk = ActionChunkPacket(
                 packet.episode_id,
                 len(self.slow_ms),
                 step,
                 step,
-                step + 4,
+                step + d_eff,
                 elapsed,
-                predicted[4:],
+                predicted[d_eff:],
                 self.name,
-                metadata={"dropped_prefix": 4, "slow_ms": self.slow_ms[-1]},
+                metadata={"dropped_prefix": d_eff, "slow_ms": self.slow_ms[-1]},
             )
+            if d_eff == 0:
+                actions.replace_with_delay_aware_merge(chunk, drop_prefix=0)
+                self.chunk_offset = 0
+                ready.append(chunk)
+            else:
+                self.pending = chunk
         elif response["fast_action"] is not None:
             if not np.isfinite(response["fast_action"]).all():
                 raise RuntimeError(f"控制步 {step} 的快修动作包含非有限值。")
@@ -180,7 +207,12 @@ class E008DualController(PolicyController):
             policy_requests=len(self.slow_ms),
             slow_ms=self.slow_ms,
             fast_ms=self.fast_ms,
-            delay_steps=4,
+            wallclock_ms=self.wallclock_ms,
+            delay_steps=self.delay_steps if self.delay_steps is not None else (
+                float(np.mean(self.delay_steps_hist)) if self.delay_steps_hist else 0.0
+            ),
+            delay_steps_hist=self.delay_steps_hist,
+            latency_source=self.latency_source,
             steady_steps=self.steady_steps,
             steady_underflow=self.steady_underflow,
             checkpoints=self.checkpoints,
