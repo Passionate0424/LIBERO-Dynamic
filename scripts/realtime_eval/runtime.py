@@ -4,6 +4,7 @@ import argparse
 import copy
 import json
 import os
+import random
 import time
 import traceback
 from pathlib import Path
@@ -903,6 +904,9 @@ class RealtimeEpisode:
         )
         oracle_switch_dist = float(getattr(args, "oracle_future_switch_dist", 0.05))
         try:
+            if args.seed is not None:
+                random.seed(int(args.seed))
+                np.random.seed(int(args.seed))
             env = OffScreenRenderEnv(
                 bddl_file_name=str(bddl),
                 camera_heights=int(args.camera_size),
@@ -1382,3 +1386,4 @@ class RealtimeEpisode:
         }
         manifest_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
         return result
+
