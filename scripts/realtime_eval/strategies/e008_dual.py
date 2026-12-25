@@ -56,6 +56,9 @@ class E008DualController(PolicyController):
         self.fast_ms = []
         self.wallclock_ms = []
         self.delay_steps_hist = []
+        self.raw_delay_steps_hist = []
+        self.overdue_steps_hist = []
+        self.expired_chunks = 0
         self.checkpoints = []
         self.started = False
         self.steady_steps = 0
@@ -147,35 +150,49 @@ class E008DualController(PolicyController):
             predicted = response["actions"]
             if not np.isfinite(prefix).all() or not np.isfinite(predicted).all():
                 raise RuntimeError(f"控制步 {step} 的慢环或快修动作包含非有限值。")
-            d_eff = (
-                int(self.delay_steps)
-                if self.delay_steps is not None
-                else max(1, min(len(predicted) - 1, int(math.ceil(elapsed * self.control_freq))))
-            )
-            self.delay_steps_hist.append(d_eff)
-            if d_eff > 0 and len(prefix) > 0:
-                self.locked.extend(prefix[:d_eff])
-            if actions.queue_len and response["fast_action"] is not None:
-                actions.replace_front_actions(response["fast_action"][None])
-            self.slow_ms.append(float(response["slow_ms"]))
-            self.slow_requests.append(step)
-            chunk = ActionChunkPacket(
-                packet.episode_id,
-                len(self.slow_ms),
-                step,
-                step,
-                step + d_eff,
-                elapsed,
-                predicted[d_eff:],
-                self.name,
-                metadata={"dropped_prefix": d_eff, "slow_ms": self.slow_ms[-1]},
-            )
-            if d_eff == 0:
-                actions.replace_with_delay_aware_merge(chunk, drop_prefix=0)
-                self.chunk_offset = 0
-                ready.append(chunk)
+            if self.delay_steps is not None:
+                raw_d = int(self.delay_steps)
             else:
-                self.pending = chunk
+                raw_d = max(1, int(math.ceil(elapsed * self.control_freq)))
+            overdue = max(0, raw_d - len(predicted))
+            self.raw_delay_steps_hist.append(raw_d)
+            self.overdue_steps_hist.append(overdue)
+            if raw_d >= len(predicted):
+                # 真实延迟已超过动作块长度：不静默截断伪造未来动作，按过期块丢弃并锁定可用前缀
+                self.expired_chunks += 1
+                self.delay_steps_hist.append(raw_d)
+                if len(prefix) > 0:
+                    self.locked.extend(prefix[: min(raw_d, len(prefix))])
+                if actions.queue_len and response["fast_action"] is not None:
+                    actions.replace_front_actions(response["fast_action"][None])
+                self.slow_ms.append(float(response["slow_ms"]))
+                self.slow_requests.append(step)
+            else:
+                d_eff = raw_d
+                self.delay_steps_hist.append(d_eff)
+                if d_eff > 0 and len(prefix) > 0:
+                    self.locked.extend(prefix[: min(d_eff, len(prefix))])
+                if actions.queue_len and response["fast_action"] is not None:
+                    actions.replace_front_actions(response["fast_action"][None])
+                self.slow_ms.append(float(response["slow_ms"]))
+                self.slow_requests.append(step)
+                chunk = ActionChunkPacket(
+                    packet.episode_id,
+                    len(self.slow_ms),
+                    step,
+                    step,
+                    step + d_eff,
+                    elapsed,
+                    predicted[d_eff:],
+                    self.name,
+                    metadata={"dropped_prefix": d_eff, "raw_delay_steps": raw_d, "slow_ms": self.slow_ms[-1]},
+                )
+                if d_eff == 0:
+                    actions.replace_with_delay_aware_merge(chunk, drop_prefix=0)
+                    self.chunk_offset = 0
+                    ready.append(chunk)
+                else:
+                    self.pending = chunk
         elif response["fast_action"] is not None:
             if not np.isfinite(response["fast_action"]).all():
                 raise RuntimeError(f"控制步 {step} 的快修动作包含非有限值。")
@@ -212,6 +229,9 @@ class E008DualController(PolicyController):
                 float(np.mean(self.delay_steps_hist)) if self.delay_steps_hist else 0.0
             ),
             delay_steps_hist=self.delay_steps_hist,
+            raw_delay_steps_hist=self.raw_delay_steps_hist,
+            overdue_steps_hist=self.overdue_steps_hist,
+            expired_chunks=int(self.expired_chunks),
             latency_source=self.latency_source,
             steady_steps=self.steady_steps,
             steady_underflow=self.steady_underflow,
