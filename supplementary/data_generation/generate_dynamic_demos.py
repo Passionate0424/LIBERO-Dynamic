@@ -1265,7 +1265,8 @@ def e025_apply_goal_roles(trace: StaticTrace, goal_map: dict[str, str], physical
     if len(goal_map) != 1:
         raise ValueError(f"E025 C1 需要唯一的抓放目标：{goal_map}")
     obj, goal = next(iter(goal_map.items()))
-    receptacles = [name for name in physical_names if goal == name or goal.startswith(name + "_")]
+    parents = [name for name in physical_names if goal.startswith(name + "_")]
+    receptacles = parents if parents else [name for name in physical_names if name == goal]
     if obj not in physical_names or len(receptacles) != 1 or receptacles[0] == obj:
         raise ValueError(f"E025 C1 BDDL 角色无法映射到物理对象：{goal_map}, {physical_names}")
     receptacle = receptacles[0]
