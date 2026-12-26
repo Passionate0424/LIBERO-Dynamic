@@ -1351,7 +1351,9 @@ def quat_angle_rad(q0: np.ndarray, q1: np.ndarray) -> float:
     return float(2.0 * math.acos(dot))
 
 
-def capture_motion_evidence_sample(env: OffScreenRenderEnv, target_cfgs: list[dict[str, Any]]) -> dict[str, Any]:
+def capture_motion_evidence_sample(
+    env: OffScreenRenderEnv, target_cfgs: list[dict[str, Any]], *, decision_obs=None,
+) -> dict[str, Any]:
     sample: dict[str, Any] = {"platforms": {}, "targets": {}}
     for state in getattr(env, "dynamic_multi_target_states", []) or []:
         name = str(state.get("name") or "")
@@ -2654,7 +2656,10 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
             # immediately and the item is recorded as an ordinary failure.
             if step_count >= int(args.max_steps):
                 return obs, 0.0, False, {"max_steps_reached": True}
-            motion_samples.append(capture_motion_evidence_sample(env, target_cfgs))
+            if args.e025_grasp_lead_steps is not None:
+                motion_samples.append(capture_motion_evidence_sample(env, target_cfgs, decision_obs=obs))
+            else:
+                motion_samples.append(capture_motion_evidence_sample(env, target_cfgs))
             if use_preview_compatible_eval:
                 obs, reward, done, info = preview_step_with_physical_dynamic(
                     env,
