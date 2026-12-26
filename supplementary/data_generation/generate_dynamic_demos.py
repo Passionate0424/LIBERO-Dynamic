@@ -1261,6 +1261,26 @@ def scripted_pick_place_available(trace: StaticTrace, allowed_names: set[str] | 
     return bool(picked) and choose_receptacle_target(trace) is not None
 
 
+def e025_apply_goal_roles(trace: StaticTrace, goal_map: dict[str, str], physical_names: set[str]) -> dict[str, str]:
+    if len(goal_map) != 1:
+        raise ValueError(f"E025 C1 需要唯一的抓放目标：{goal_map}")
+    obj, goal = next(iter(goal_map.items()))
+    receptacles = [name for name in physical_names if goal == name or goal.startswith(name + "_")]
+    if obj not in physical_names or len(receptacles) != 1 or receptacles[0] == obj:
+        raise ValueError(f"E025 C1 BDDL 角色无法映射到物理对象：{goal_map}, {physical_names}")
+    receptacle = receptacles[0]
+    if not trace.target_phase[obj].get("picked_target"):
+        raise ValueError(f"E025 C1 静态示范未检测到抓取：{obj}")
+    for name, phase in trace.target_phase.items():
+        if name != obj:
+            phase["picked_target"] = False
+            phase.pop("pick_step", None)
+            phase.pop("release_step", None)
+    if not scripted_pick_place_available(trace, {obj}) or choose_receptacle_target(trace) != receptacle:
+        raise ValueError(f"E025 C1 角色校准后静态抓放仍不可用：{obj} → {receptacle}")
+    return {obj: receptacle}
+
+
 def picked_target_names(trace: StaticTrace, allowed_names: set[str] | None = None) -> list[str]:
     return [
         name
@@ -2437,6 +2457,8 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
         control_freq=int(args.control_freq),
         trace_cache_dir=args.output_dir / "static_trace_cache",
     )
+    if args.e025_grasp_lead_steps is not None:
+        goal_receptacle_by_object = e025_apply_goal_roles(trace, goal_receptacle_by_object, dynamic_target_names)
     if use_preview_compatible_eval:
         os.environ["LIBERO_DYNAMIC_CONFIG"] = str(NO_DYNAMIC_CONFIG)
     else:
@@ -2864,6 +2886,7 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
             )
         elif use_scripted:
             controller_name = "scripted_relative_pick_place"
+            c1_mode = args.e025_grasp_lead_steps is not None
             cfg_by_name = {cfg["name"]: cfg for cfg in trace_target_cfgs}
             if bool(args.scripted_goal_object_only):
                 picked_names = sorted(
@@ -2882,6 +2905,7 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
             if bool(args.scripted_moka_stove_pot1_first) and {"moka_pot_1", "moka_pot_2"}.issubset(set(picked_names)):
                 picked_names = sorted(picked_names, key=lambda obj_name: 0 if obj_name == "moka_pot_1" else 1)
             scripted_events: list[dict[str, Any]] = []
+            c1_grasp_events: list[dict[str, Any]] = []
             scripted_release_source_steps: list[int] = []
             scripted_suffix_anchors: list[tuple[str | None, int]] = []
             deferred_moka_stove_pushes: list[tuple[str, str]] = []
@@ -3084,13 +3108,35 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
                     rel_place[:2] *= 1.0 - center_bias
                     rel_obj_place[:2] *= 1.0 - center_bias
 
+                previous_pick_observation: tuple[int, np.ndarray] | None = None
+
                 def grasp_target(
                     offset_z: float = 0.0,
                     obj_name: str = name,
                     rel: np.ndarray = rel_pick,
                     static_quat: np.ndarray = static_pick_quat,
+                    *,
+                    approaching: bool = False,
                 ):
-                    return transformed_relative_target(obj_name, rel, static_quat, offset_z=float(offset_z))
+                    nonlocal previous_pick_observation
+                    target = transformed_relative_target(obj_name, rel, static_quat, offset_z=float(offset_z))
+                    if not c1_mode or not approaching or target is None or step_count >= int(args.max_steps):
+                        return target
+                    current = pose_pos(obj_name)
+                    if current is None:
+                        raise ValueError(f"E025 C1 抓前位姿缺失：{obj_name}")
+                    previous = previous_pick_observation
+                    previous_pick_observation = (step_count, current.copy())
+                    if previous is None or previous[0] != step_count - 1:
+                        return target
+                    displacement = current - previous[1]
+                    applied = args.e025_grasp_lead_steps * displacement
+                    c1_grasp_events.append({
+                        "object": obj_name, "previous_step": previous[0], "step": step_count,
+                        "observed_displacement_m": displacement.tolist(),
+                        "applied_lead_m": applied.tolist(), "triggered": bool(np.any(applied)),
+                    })
+                    return target + applied
 
                 repick_info_by_name[name] = (rel_pick.copy(), static_pick_quat.copy(), receptacle_name)
 
@@ -3109,7 +3155,7 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
                 )
 
                 def pregrasp_detour_target(scale: float = 1.0) -> np.ndarray | None:
-                    target = grasp_target(float(args.scripted_hover_z_m))
+                    target = grasp_target(float(args.scripted_hover_z_m), approaching=True)
                     if target is None:
                         return None
                     return target + pregrasp_detour * float(scale)
@@ -3132,8 +3178,8 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
                             tol_m=args.scripted_hover_tol_m,
                             label=f"{name}:pregrasp_transition_{transition_idx}",
                         )
-                move_to(lambda: grasp_target(float(args.scripted_hover_z_m)), gripper=-1.0, max_steps=args.scripted_move_steps, tol_m=args.scripted_hover_tol_m, label=f"{name}:hover_pick")
-                move_to(lambda: grasp_target(0.0), gripper=-1.0, max_steps=args.scripted_move_steps, tol_m=args.scripted_grasp_tol_m, label=f"{name}:grasp_pose")
+                move_to(lambda: grasp_target(float(args.scripted_hover_z_m), approaching=True), gripper=-1.0, max_steps=args.scripted_move_steps, tol_m=args.scripted_hover_tol_m, label=f"{name}:hover_pick")
+                move_to(lambda: grasp_target(0.0, approaching=True), gripper=-1.0, max_steps=args.scripted_move_steps, tol_m=args.scripted_grasp_tol_m, label=f"{name}:grasp_pose")
                 for _ in range(int(args.scripted_gripper_steps)):
                     target = grasp_target(0.0)
                     if target is None:
@@ -3730,6 +3776,7 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
                     "static_prefix_steps": int(scripted_prefix_steps),
                     "static_suffix_steps": int(scripted_suffix_steps),
                     "events": scripted_events,
+                    **({"e025_grasp_lead": c1_grasp_events} if c1_mode else {}),
                 }
             )
         else:
@@ -4080,6 +4127,7 @@ def run_dynamic_item(item: dict[str, Any], args: argparse.Namespace) -> dict[str
             "comp_smoothing_alpha": float(args.comp_smoothing_alpha),
             "max_comp_norm_m": round(float(max_comp_norm), 6),
             "target_phase": trace.target_phase,
+            **({"e025_goal_roles": goal_receptacle_by_object} if args.e025_grasp_lead_steps is not None else {}),
             "grasp_guard": {
                 "enabled": bool(args.grasp_guard),
                 "hold_counts": grasp_hold_counts,
@@ -4555,6 +4603,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--scripted-plate-push-target-x-offset-m", type=float, default=0.0)
     parser.add_argument("--scripted-plate-push-target-y-offset-m", type=float, default=0.0)
     parser.add_argument("--max-logged-scripted-events", type=int, default=80)
+    parser.add_argument("--e025-grasp-lead-steps", type=int, choices=(0, 4), default=None)
     parser.add_argument("--keep-static-support-contact", action="store_true", default=True)
     parser.add_argument("--static-support-clearance-m", type=float, default=0.001)
     parser.add_argument("--preview-compatible-eval", action=argparse.BooleanOptionalAction, default=True)
