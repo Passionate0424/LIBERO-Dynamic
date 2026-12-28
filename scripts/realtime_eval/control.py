@@ -17,6 +17,7 @@ CONTROL_MODE_CHOICES = (
     "e006",
     "e006_dual",
     "e008_dual",
+    "e026_timeaxis",
     "vlash_future_state",
     "hold_latency",
     "naive_async_queue",
@@ -755,6 +756,10 @@ def build_policy_controller(
         from .strategies.e008_dual import E008DualController
 
         return E008DualController(policy, language, control_freq, latency_sampler)
+    if canonical_mode == "e026_timeaxis":
+        from .strategies.e026_timeaxis import E026TimeAxisController
+
+        return E026TimeAxisController(policy, language, control_freq, latency_sampler)
     if canonical_mode == "sync_hold":
         from .strategies.sync_hold import SyncHoldController
 
