@@ -139,6 +139,7 @@ def _verify_outputs(
     trained_ckpt: Path,
     condition_group: str,
     frozen: dict,
+    expected_step: int = 1500,
 ) -> dict:
     svc = json.loads(service_path.read_text(encoding="utf-8"))
     if svc.get("handoff_eligible") is not True or svc.get("opening_probe_passed") is not True:
@@ -155,8 +156,8 @@ def _verify_outputs(
         raise ValueError(f"service architecture_name mismatch: {svc.get('architecture_name')!r}")
     if Path(svc["trained_checkpoint"]).resolve() != trained_ckpt.resolve():
         raise ValueError(f"service trained_checkpoint mismatch: {svc['trained_checkpoint']} != {trained_ckpt}")
-    if int(svc.get("trained_checkpoint_step", -1)) != 1500:
-        raise ValueError(f"service trained_checkpoint_step={svc.get('trained_checkpoint_step')!r} != 1500")
+    if int(svc.get("trained_checkpoint_step", -1)) != int(expected_step):
+        raise ValueError(f"service trained_checkpoint_step={svc.get('trained_checkpoint_step')!r} != {expected_step}")
     if Path(svc["dataset_stats"]).resolve() != DEFAULT_STATS.resolve():
         raise ValueError(f"service dataset_stats mismatch: {svc['dataset_stats']}")
     if Path(svc["base_checkpoint"]).resolve() != DEFAULT_BASE.resolve():
@@ -391,7 +392,7 @@ def main() -> None:
         )
 
     if not args.force and manifest_path.is_file() and service_path.is_file() and summary_path.is_file():
-        res = _verify_outputs(manifest_path, service_path, expected_ids, trained, args.condition_group, frozen)
+        res = _verify_outputs(manifest_path, service_path, expected_ids, trained, args.condition_group, frozen, args.expected_step)
         print(f"[REUSE] {args.condition_group} {args.subset}: {res['success']}/{res['n']} (uf={res['steady_underflow']})", flush=True)
         return
 
@@ -492,7 +493,7 @@ def main() -> None:
                 except subprocess.TimeoutExpired:
                     proc.kill()
 
-    res = _verify_outputs(manifest_path, service_path, expected_ids, trained, args.condition_group, frozen)
+    res = _verify_outputs(manifest_path, service_path, expected_ids, trained, args.condition_group, frozen, args.expected_step)
     summary = {
         "experiment": "E026",
         "condition_group": args.condition_group,
