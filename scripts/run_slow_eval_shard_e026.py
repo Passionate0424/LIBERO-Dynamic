@@ -160,8 +160,9 @@ def _verify_outputs(
         raise ValueError(f"service trained_checkpoint_step={svc.get('trained_checkpoint_step')!r} != {expected_step}")
     if Path(svc["dataset_stats"]).resolve() != DEFAULT_STATS.resolve():
         raise ValueError(f"service dataset_stats mismatch: {svc['dataset_stats']}")
-    if Path(svc["base_checkpoint"]).resolve() != DEFAULT_BASE.resolve():
-        raise ValueError(f"service base_checkpoint mismatch: {svc['base_checkpoint']}")
+    base_checkpoint = svc.get("base_checkpoint") or svc.get("checkpoint")
+    if not base_checkpoint or Path(base_checkpoint).resolve() != DEFAULT_BASE.resolve():
+        raise ValueError(f"service base_checkpoint mismatch: {base_checkpoint!r}")
     contract = svc.get("timeaxis_contract")
     expected_contract = {
         "max_d": 6,
